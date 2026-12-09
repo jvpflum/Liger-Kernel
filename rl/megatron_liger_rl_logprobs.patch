@@ -278,10 +278,10 @@ index 68dc3aa..f5205e1 100644
      using environments that evaluate pass@k so we default to a lower number."""
 diff --git a/tests/unit_tests/ops/test_liger_selected_logprobs.py b/tests/unit_tests/ops/test_liger_selected_logprobs.py
 new file mode 100644
-index 0000000..3ef3639
+index 0000000..db03ebd
 --- /dev/null
 +++ b/tests/unit_tests/ops/test_liger_selected_logprobs.py
-@@ -0,0 +1,205 @@
+@@ -0,0 +1,202 @@
 +# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 +
 +"""Liger fused selected-token log-probabilities against Megatron's vocab-parallel path."""
@@ -293,8 +293,8 @@ index 0000000..3ef3639
 +import pytest
 +import torch
 +
-+from megatron.core.models.gpt.gpt_layer_specs import get_gpt_layer_local_spec
 +from megatron.core import parallel_state
++from megatron.core.models.gpt.gpt_layer_specs import get_gpt_layer_local_spec
 +from megatron.core.models.gpt.gpt_model import GPTModel
 +from megatron.core.ops.loss.liger_selected_logprobs import (
 +    SelectedLogprobsContext,
@@ -396,10 +396,7 @@ index 0000000..3ef3639
 +        assert fused_grads.keys() == native_grads.keys()
 +        for name in native_grads:
 +            torch.testing.assert_close(
-+                fused_grads[name],
-+                native_grads[name],
-+                **tol,
-+                msg=lambda m, n=name: f"{n}: {m}",
++                fused_grads[name], native_grads[name], **tol, msg=lambda m, n=name: f"{n}: {m}"
 +            )
 +        with torch.no_grad():
 +            again = model(
