@@ -1,0 +1,338 @@
+diff --git a/megatron/core/ops/loss/liger_selected_logprobs.py b/megatron/core/ops/loss/liger_selected_logprobs.py
+new file mode 100644
+index 0000000..676d417
+--- /dev/null
++++ b/megatron/core/ops/loss/liger_selected_logprobs.py
+@@ -0,0 +1,90 @@
++# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
++
++"""Selected-token log-probabilities fused with the vocab-parallel output projection.
++
++``liger_selected_logprobs`` is a GPT ``output_processor``: it takes the final hidden states
++and the output layer's local vocabulary shard and returns ``log p(label)`` per token without
++materializing logits. Liger's tensor-parallel fused linear cross entropy projects and reduces
++the vocabulary in token chunks (or in one CUTLASS kernel on Hopper/Blackwell when its native
++extension is installed) and recomputes the projection in backward, so neither the
++``[tokens, vocab / tp]`` logits nor their gradient are ever stored.
++"""
++
++from __future__ import annotations
++
++from dataclasses import dataclass
++from functools import cache
++
++import torch
++
++from megatron.core.ops._backends import require
++from megatron.core.tensor_parallel.mappings import gather_from_sequence_parallel_region
++
++
++@cache
++def _fused_linear_ce():
++    library = require(
++        "liger_kernel.ops.fused_linear_scaled_cross_entropy",
++        "LigerFusedLinearScaledCrossEntropyTPFunction",
++        min_version="0.8.6",
++        dist="liger-kernel",
++        needed_by="Liger fused selected-token log-probabilities",
++    )
++    return library.LigerFusedLinearScaledCrossEntropyTPFunction
++
++
++def check_liger_selected_logprobs_available() -> None:
++    """Raise ImportError now, rather than in the first forward, when Liger is missing."""
++    _fused_linear_ce()
++
++
++@dataclass
++class SelectedLogprobsContext:
++    """``output_processor_context`` for ``liger_selected_logprobs``.
++
++    Attributes:
++        labels: global token ids ``[b, s]``, one per hidden state, in the model's
++            batch-major layout.
++        out_dtype: dtype of the returned log-probabilities.
++    """
++
++    labels: torch.Tensor
++    out_dtype: torch.dtype
++
++
++def liger_selected_logprobs(
++    *, hidden_states, output_layer, output_weight, context, config, **unused
++) -> torch.Tensor:
++    """Return ``log p(labels)`` as ``[b, s]`` from hidden states ``[s(/tp), b, h]``.
++
++    The input gradient leaves Liger already reduced over the tensor-parallel group, which
++    is what the output layer's own ``copy_to_tensor_model_parallel_region`` would produce;
++    under sequence parallelism the all-gather here therefore splits the gradient instead of
++    reduce-scattering it. The weight gradient is this rank's vocabulary shard.
++    """
++    del unused
++    if getattr(config, "use_mup", False) and getattr(config, "mup_output_mult", 1.0) != 1.0:
++        raise ValueError("Liger selected log-probabilities do not support MuP output scaling")
++    if getattr(output_layer, "bias", None) is not None:
++        raise ValueError("Liger selected log-probabilities require a bias-free output layer")
++    tp_group = output_layer.tp_group
++    weight = output_weight if output_weight is not None else output_layer.weight
++
++    if output_layer.sequence_parallel:
++        hidden_states = gather_from_sequence_parallel_region(
++            hidden_states, tensor_parallel_output_grad=False, group=tp_group
++        )
++    labels = context.labels
++    s, b, h = hidden_states.shape
++    if labels.shape != (b, s):
++        raise ValueError(
++            f"labels {tuple(labels.shape)} do not match hidden states {(s, b, h)} as [b, s]"
++        )
++    # Batch-major token order so the result reshapes straight to [b, s].
++    tokens = hidden_states.transpose(0, 1).reshape(b * s, h)
++    if tokens.dtype != weight.dtype:
++        tokens = tokens.to(weight.dtype)
++    nll = _fused_linear_ce().apply(
++        tokens, weight, labels.reshape(-1).to(torch.int64), tp_group
++    )
++    return (-nll).view(b, s).to(context.out_dtype)
+diff --git a/megatron/rl/rl_utils.py b/megatron/rl/rl_utils.py
+index 33c167d..a5b8f95 100644
+--- a/megatron/rl/rl_utils.py
++++ b/megatron/rl/rl_utils.py
+@@ -64,6 +64,10 @@ from megatron.core.models.common.embeddings.rotary_pos_embedding import RotaryEm
+ from megatron.core.models.common.language_module.language_module import LanguageModule
+ from megatron.core.num_microbatches_calculator import reconfigure_num_microbatches_calculator
+ from megatron.core.optimizer import MegatronOptimizer
++from megatron.core.ops.loss.liger_selected_logprobs import (
++    SelectedLogprobsContext,
++    liger_selected_logprobs,
++)
+ from megatron.core.packed_seq_params import PackedSeqParams
+ from megatron.core.pipeline_parallel import get_forward_backward_func
+ from megatron.core.pipeline_parallel.utils import get_pp_last_rank, is_pp_last_stage
+@@ -1427,6 +1431,28 @@ def get_logprobs(model, tokens, position_ids, no_grad=False, sequence_packing=Fa
+                     packed_seq_params,
+                 )
+ 
++            fused_logprobs = cfg.rl.rl_logprobs_impl == "liger"
++            processor_kwargs = {}
++            if fused_logprobs:
++                # Labels aligned with every input position; the last position gets a dummy
++                # label whose logprob is dropped below, as with the native path.
++                labels_in = (
++                    local_labels
++                    if cp_size > 1
++                    else torch.cat([tokens[:, 1:], tokens[:, -1:]], dim=1)
++                )
++                processor_kwargs = dict(
++                    output_processor=liger_selected_logprobs,
++                    output_processor_context=SelectedLogprobsContext(
++                        labels=labels_in,
++                        out_dtype=(
++                            torch.float32
++                            if is_batch_invariant_mode_enabled() or fp32_output
++                            else torch.bfloat16 if args.bf16 else torch.float16
++                        ),
++                    ),
++                )
++
+             with torch.no_grad() if no_grad else nullcontext():
+                 logits_or_hidden_states = model(
+                     tokens_in,
+@@ -1435,6 +1461,7 @@ def get_logprobs(model, tokens, position_ids, no_grad=False, sequence_packing=Fa
+                     packed_seq_params=packed_seq_params_in,
+                     runtime_gather_output=False,
+                     fp32_output=fp32_output,
++                    **processor_kwargs,
+                 )
+ 
+             set_model_config_attribute(model, "flash_decode", flash_decode)
+@@ -1448,10 +1475,14 @@ def get_logprobs(model, tokens, position_ids, no_grad=False, sequence_packing=Fa
+         tp_group = pg_collection.tp
+         with nvtx_range("rl/log-softmax", time=True):
+             # No one else reads the logits, the model's backward pass included: hand them over.
++            if fused_logprobs:
++                # The output processor already returned log p(label) per position.
++                local_logprobs = logits
+             if cp_size > 1:
+-                local_logprobs = vocab_parallel_selective_log_softmax(
+-                    logits, local_labels, tp_group, owns_logits=True
+-                )
++                if not fused_logprobs:
++                    local_logprobs = vocab_parallel_selective_log_softmax(
++                        logits, local_labels, tp_group, owns_logits=True
++                    )
+                 # Differentiable all-gather so training pass can backprop through the reassembly.
+                 # With no-grad, this acts as a plain all_gather.
+                 gathered = torch.distributed.nn.functional.all_gather(
+@@ -1463,10 +1494,13 @@ def get_logprobs(model, tokens, position_ids, no_grad=False, sequence_packing=Fa
+             else:
+                 # We do not need logprobs for the n+1 token: the last position gets a dummy
+                 # label and its logprob is dropped, as with context parallelism above.
+-                labels = torch.cat([tokens[:, 1:], tokens[:, -1:]], dim=1)
+-                logprobs = vocab_parallel_selective_log_softmax(
+-                    logits, labels, tp_group, owns_logits=True
+-                )[:, :-1]
++                if fused_logprobs:
++                    logprobs = local_logprobs[:, :-1]
++                else:
++                    labels = torch.cat([tokens[:, 1:], tokens[:, -1:]], dim=1)
++                    logprobs = vocab_parallel_selective_log_softmax(
++                        logits, labels, tp_group, owns_logits=True
++                    )[:, :-1]
+         return logprobs
+ 
+ 
+diff --git a/megatron/training/config/rl_config.py b/megatron/training/config/rl_config.py
+index 68dc3aa..f5205e1 100644
+--- a/megatron/training/config/rl_config.py
++++ b/megatron/training/config/rl_config.py
+@@ -30,6 +30,13 @@ class RLConfig:
+     """Do not run the trainer's old-policy and reference log-prob passes over each collected
+     batch, and keep no reference copy of the weights. Requires rl_rollout_only."""
+ 
++    rl_logprobs_impl: Literal["native", "liger"] = "native"
++    """How the trainer computes selected-token log-probabilities. native projects the full
++    vocab-parallel logits and reduces them; liger fuses the output projection with the
++    reduction through Liger-Kernel (liger-kernel>=0.8.6), so the [tokens, vocab / tp] logits
++    and their gradient are never stored. liger requires no MuP output scaling and a bias-free
++    output layer."""
++
+     rl_prompts_per_eval: int = 32
+     """Number of prompts to evaluate for each RL task. This evaluation can be very expensive when
+     using environments that evaluate pass@k so we default to a lower number."""
+diff --git a/tests/unit_tests/ops/test_liger_selected_logprobs.py b/tests/unit_tests/ops/test_liger_selected_logprobs.py
+new file mode 100644
+index 0000000..3d2bb79
+--- /dev/null
++++ b/tests/unit_tests/ops/test_liger_selected_logprobs.py
+@@ -0,0 +1,130 @@
++# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
++
++"""Liger fused selected-token log-probabilities against Megatron's vocab-parallel path."""
++
++import sys
++
++import pytest
++import torch
++
++from megatron.core.models.gpt.gpt_layer_specs import get_gpt_layer_local_spec
++from megatron.core.models.gpt.gpt_model import GPTModel
++from megatron.core.ops.loss.liger_selected_logprobs import (
++    SelectedLogprobsContext,
++    check_liger_selected_logprobs_available,
++    liger_selected_logprobs,
++)
++from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
++from megatron.core.transformer.transformer_config import TransformerConfig
++from megatron.rl.rl_utils import vocab_parallel_selective_log_softmax
++from tests.unit_tests.test_utilities import Utils
++
++_LIBRARY = "liger_kernel.ops.fused_linear_scaled_cross_entropy"
++
++
++def test_missing_liger_fails_at_selection(monkeypatch):
++    from megatron.core.ops.loss import liger_selected_logprobs as module
++
++    module._fused_linear_ce.cache_clear()
++    monkeypatch.setitem(sys.modules, _LIBRARY, None)
++    with pytest.raises(ImportError, match="Liger fused selected-token log-probabilities"):
++        check_liger_selected_logprobs_available()
++    module._fused_linear_ce.cache_clear()
++
++
++@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
++@pytest.mark.parametrize(
++    "tp,sequence_parallel,tied",
++    [(1, False, False), (1, False, True), (2, False, False), (2, True, False), (2, True, True)],
++)
++def test_gpt_logprobs_and_gradients_match_native(tp, sequence_parallel, tied):
++    pytest.importorskip(_LIBRARY)
++    if Utils.world_size < tp:
++        pytest.skip(f"needs {tp} GPUs")
++    Utils.initialize_model_parallel(tensor_model_parallel_size=tp)
++    try:
++        model_parallel_cuda_manual_seed(123)
++        config = TransformerConfig(
++            num_layers=2,
++            hidden_size=64,
++            num_attention_heads=4,
++            use_cpu_initialization=True,
++            tensor_model_parallel_size=tp,
++            sequence_parallel=sequence_parallel,
++            add_bias_linear=False,
++            hidden_dropout=0.0,
++            attention_dropout=0.0,
++        )
++        vocab = 1000
++        model = GPTModel(
++            config=config,
++            transformer_layer_spec=get_gpt_layer_local_spec(),
++            vocab_size=vocab,
++            max_sequence_length=64,
++            share_embeddings_and_output_weights=tied,
++        ).cuda()
++        batch, seq = 3, 32
++        generator = torch.Generator().manual_seed(7)
++        tokens = torch.randint(vocab, (batch, seq), generator=generator).cuda()
++        position_ids = torch.arange(seq).expand(batch, seq).cuda()
++        labels = torch.randint(vocab, (batch, seq), generator=generator).cuda()
++        upstream = torch.randn(batch, seq, generator=generator).cuda()
++        mask = torch.triu(torch.ones(1, 1, seq, seq, dtype=torch.bool, device="cuda"), 1)
++        tp_group = model.output_layer.tp_group
++
++        def grads():
++            out = {n: p.grad.clone() for n, p in model.named_parameters() if p.grad is not None}
++            model.zero_grad(set_to_none=True)
++            return out
++
++        logits = model(tokens, position_ids, mask, runtime_gather_output=False)
++        native = vocab_parallel_selective_log_softmax(logits, labels, tp_group)
++        native.backward(upstream)
++        native_grads = grads()
++
++        fused = model(
++            tokens,
++            position_ids,
++            mask,
++            runtime_gather_output=False,
++            output_processor=liger_selected_logprobs,
++            output_processor_context=SelectedLogprobsContext(labels, torch.float32),
++        )
++        fused.backward(upstream)
++        fused_grads = grads()
++
++        assert fused.shape == (batch, seq) and fused.dtype == torch.float32
++        torch.testing.assert_close(fused, native, atol=1e-5, rtol=1e-5)
++        assert fused_grads.keys() == native_grads.keys()
++        for name in native_grads:
++            torch.testing.assert_close(
++                fused_grads[name], native_grads[name], atol=1e-5, rtol=1e-4, msg=name
++            )
++        with torch.no_grad():
++            again = model(
++                tokens,
++                position_ids,
++                mask,
++                runtime_gather_output=False,
++                output_processor=liger_selected_logprobs,
++                output_processor_context=SelectedLogprobsContext(labels, torch.bfloat16),
++            )
++        assert again.dtype == torch.bfloat16
++        torch.testing.assert_close(again.float(), native.detach(), atol=0.05, rtol=0.02)
++    finally:
++        Utils.destroy_model_parallel()
++
++
++def test_rejects_mup_output_scaling():
++    class _Layer:
++        bias = None
++
++    config = type("C", (), {"use_mup": True, "mup_output_mult": 0.5})()
++    with pytest.raises(ValueError, match="MuP"):
++        liger_selected_logprobs(
++            hidden_states=None,
++            output_layer=_Layer(),
++            output_weight=None,
++            context=None,
++            config=config,
++        )
