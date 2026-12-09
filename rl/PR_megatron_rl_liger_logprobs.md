@@ -27,7 +27,7 @@ H=4096, V=151936 (Qwen-sized), bf16, NGC 26.10. GPU time in ms, with extra peak 
 
 TP=2 at 16k tokens (CUDA-event ms): H100 no-grad 16.7 vs 25.0, train 70.7 vs 79.5. B200 no-grad 9.1 vs 14.3, train 35.5 vs 43.4.
 Against an fp32 reference, the Liger logprob error is 0.001 and the native bf16-logits path's is 0.035; input-gradient error is the same.
-Without `liger-cute-kernels` (torch fallback), memory is still flat (1.2 GiB no-grad at 32k), but it is about 20-45% slower than Megatron's path, so the native kernel is the recommended setup.
+Without `liger-cute-kernels` (torch fallback), memory is still flat (1.2 GiB no-grad at 32k), but it is about 20-50% slower than Megatron's path (H100 and RTX 5090), so the native kernel is the recommended setup.
 
 ## Testing
 
