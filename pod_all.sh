@@ -5,7 +5,7 @@ R=/root/ml; mkdir -p $R; cd $R
 NG=$(nvidia-smi -L | wc -l)
 nvidia-smi --query-gpu=name,memory.total --format=csv
 python -c "import torch,triton,transformer_engine as te;print('torch',torch.__version__,'triton',triton.__version__,'TE',te.__version__)"
-pip install -q pytest requests einops transformers 2>&1 | tail -1
+pip install -q pytest requests einops transformers wandb tensorboard openai fastapi uvicorn 2>&1 | tail -1
 B=https://raw.githubusercontent.com/jvpflum/Liger-Kernel/megatron/bench-scripts
 for f in bench_meg_liger.py rl/bench_rl_logprobs.py rl/megatron_liger_rl_logprobs.patch; do curl -sfL $B/$f -o $R/$(basename $f); done
 git clone -q https://github.com/jvpflum/Liger-Kernel lk && (cd lk && git fetch -q origin megatron/rope-sbhd megatron/swiglu-fp32-product main)
