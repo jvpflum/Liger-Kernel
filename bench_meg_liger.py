@@ -14,6 +14,17 @@ def bench(fn, iters=50, warm=10):
     e.record(); torch.cuda.synchronize()
     return s.elapsed_time(e) / iters * 1000  # us
 
+def gpu_us(fn, iters=20, warm=5):
+    """Summed device-kernel time per iteration (immune to slow-host launch gaps)."""
+    from torch.profiler import profile, ProfilerActivity
+    for _ in range(warm): fn()
+    torch.cuda.synchronize()
+    with profile(activities=[ProfilerActivity.CUDA]) as prof:
+        for _ in range(iters): fn()
+        torch.cuda.synchronize()
+    tot = sum(e.self_device_time_total for e in prof.key_averages())
+    return tot / iters
+
 def peak(fn):
     torch.cuda.synchronize(); torch.cuda.reset_peak_memory_stats(); base = torch.cuda.memory_allocated()
     fn(); torch.cuda.synchronize()
@@ -55,12 +66,12 @@ if mode in ("all", "swiglu"):
                     fn = lambda: (lambda y: (y.backward(dy), setattr(x, "grad", None)))(f(x, None))
                 else:
                     fn = lambda: (lambda y: (y.backward(dy), setattr(x, "grad", None)))(f(x))
-                t = bench(fn); m = peak(fn)
+                t = bench(fn); m = peak(fn); g = gpu_us(fn)
                 y = f(x, None) if name.startswith("liger") else f(x)
                 dx, = torch.autograd.grad(y, x, dy)
                 e1 = (y.float() - ref).abs().max().item(); e2 = (dx.float() - ref_dx).abs().max().item()
                 fwd = bench(lambda: f(x.detach(), None) if name.startswith("liger") else f(x.detach()))
-                print(f"S={S:6d} B={B} F={F_:6d} {name:16s} fb {t:8.1f}us  fwd {fwd:7.1f}us  peak {m:7.1f}MiB  err {e1:.3g}/{e2:.3g}")
+                print(f"S={S:6d} B={B} F={F_:6d} {name:16s} gpu {g:8.1f}us fb {t:8.1f}us  fwd {fwd:7.1f}us  peak {m:7.1f}MiB  err {e1:.3g}/{e2:.3g}")
             except Exception as ex:
                 print(f"S={S} F={F_} {name}: FAILED {repr(ex)[:160]}")
         del x0, dy, xf, ref, ref_dx; torch.cuda.empty_cache()
@@ -101,7 +112,7 @@ if mode in ("all", "rope"):
                 q, k, _ = qkv.split([H, Hkv, Hkv], 2)
                 oq, ok = f(q, k, fr); torch.autograd.backward((oq, ok), (gq, gk)); qkv.grad = None
             try:
-                t = bench(fn); m = peak(fn)
+                t = bench(fn); m = peak(fn); g = gpu_us(fn)
                 def fw():
                     with torch.no_grad():
                         q, k, _ = qkv.split([H, Hkv, Hkv], 2); f(q, k, fr)
@@ -110,7 +121,7 @@ if mode in ("all", "rope"):
                 dx, = torch.autograd.grad((oq, ok), qkv, (gq, gk))
                 e1 = max((oq.float() - rq).abs().max().item(), (ok.float() - rk).abs().max().item())
                 e2 = (dx.float() - rdx).abs().max().item()
-                print(f"S={S:6d} B={B} H={H:3d}/{Hkv:2d} {name:16s} fb {t:8.1f}us  fwd {fwd:7.1f}us  peak {m:7.1f}MiB  err {e1:.3g}/{e2:.3g}")
+                print(f"S={S:6d} B={B} H={H:3d}/{Hkv:2d} {name:16s} gpu {g:8.1f}us fb {t:8.1f}us  fwd {fwd:7.1f}us  peak {m:7.1f}MiB  err {e1:.3g}/{e2:.3g}")
             except Exception as ex:
                 print(f"S={S} {name}: FAILED {repr(ex)[:160]}")
         del qkv0, xf, rq, rk, rdx; torch.cuda.empty_cache()

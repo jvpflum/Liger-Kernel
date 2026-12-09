@@ -30,7 +30,12 @@ def measure(fn, h, w, y, train):
     torch.cuda.synchronize(); s.record()
     for _ in range(5): step()
     e.record(); torch.cuda.synchronize()
-    return s.elapsed_time(e) / 5, peak
+    from torch.profiler import profile, ProfilerActivity
+    with profile(activities=[ProfilerActivity.CUDA]) as prof:
+        for _ in range(3): step()
+        torch.cuda.synchronize()
+    gpu = sum(ev.self_device_time_total for ev in prof.key_averages()) / 3 / 1000
+    return s.elapsed_time(e) / 5, peak, gpu
 
 H = int(os.environ.get("H", 4096)); V = int(os.environ.get("V", 151936))
 for N in [int(x) for x in os.environ.get("NS", "4096,8192,16384").split(",")]:
@@ -44,8 +49,8 @@ for N in [int(x) for x in os.environ.get("NS", "4096,8192,16384").split(",")]:
     for train in (False, True):
         for name, fn in (("native", native), ("liger", liger)):
             try:
-                t, m = measure(fn, h, w, y, train)
-                print(f"tokens={N:6d} H={H} V={V} {'train' if train else 'nograd'} {name:7s} {t:8.2f} ms  peak +{m:6.2f} GiB")
+                t, m, g = measure(fn, h, w, y, train)
+                print(f"tokens={N:6d} H={H} V={V} {'train' if train else 'nograd'} {name:7s} wall {t:8.2f} ms  gpu {g:8.2f} ms  peak +{m:6.2f} GiB")
             except torch.OutOfMemoryError:
                 print(f"tokens={N:6d} {'train' if train else 'nograd'} {name:7s} OOM"); torch.cuda.empty_cache()
     print(f"tokens={N:6d} max |native - liger| logprob = {err:.3g}")
