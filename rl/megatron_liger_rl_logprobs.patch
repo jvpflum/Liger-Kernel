@@ -202,14 +202,15 @@ index 68dc3aa..f5205e1 100644
      using environments that evaluate pass@k so we default to a lower number."""
 diff --git a/tests/unit_tests/ops/test_liger_selected_logprobs.py b/tests/unit_tests/ops/test_liger_selected_logprobs.py
 new file mode 100644
-index 0000000..3d2bb79
+index 0000000..caa0756
 --- /dev/null
 +++ b/tests/unit_tests/ops/test_liger_selected_logprobs.py
-@@ -0,0 +1,130 @@
+@@ -0,0 +1,144 @@
 +# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 +
 +"""Liger fused selected-token log-probabilities against Megatron's vocab-parallel path."""
 +
++import os
 +import sys
 +
 +import pytest
@@ -228,6 +229,15 @@ index 0000000..3d2bb79
 +from tests.unit_tests.test_utilities import Utils
 +
 +_LIBRARY = "liger_kernel.ops.fused_linear_scaled_cross_entropy"
++
++
++def _grad_tolerance():
++    """fp32 tolerance, wider when cuBLAS runs fp32 matmuls in TF32 (NGC images force it on)."""
++    tf32 = os.environ.get("NVIDIA_TF32_OVERRIDE") != "0" and (
++        torch.backends.cuda.matmul.allow_tf32
++        or os.environ.get("TORCH_ALLOW_TF32_CUBLAS_OVERRIDE") == "1"
++    )
++    return dict(atol=1e-3, rtol=2e-2) if tf32 else dict(atol=1e-5, rtol=1e-4)
 +
 +
 +def test_missing_liger_fails_at_selection(monkeypatch):
@@ -302,11 +312,15 @@ index 0000000..3d2bb79
 +        fused_grads = grads()
 +
 +        assert fused.shape == (batch, seq) and fused.dtype == torch.float32
-+        torch.testing.assert_close(fused, native, atol=1e-5, rtol=1e-5)
++        tol = _grad_tolerance()
++        torch.testing.assert_close(fused, native, **tol)
 +        assert fused_grads.keys() == native_grads.keys()
 +        for name in native_grads:
 +            torch.testing.assert_close(
-+                fused_grads[name], native_grads[name], atol=1e-5, rtol=1e-4, msg=name
++                fused_grads[name],
++                native_grads[name],
++                **tol,
++                msg=lambda m, n=name: f"{n}: {m}",
 +            )
 +        with torch.no_grad():
 +            again = model(
