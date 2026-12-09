@@ -1,9 +1,9 @@
 diff --git a/megatron/core/ops/loss/liger_selected_logprobs.py b/megatron/core/ops/loss/liger_selected_logprobs.py
 new file mode 100644
-index 0000000..676d417
+index 0000000..5f32eda
 --- /dev/null
 +++ b/megatron/core/ops/loss/liger_selected_logprobs.py
-@@ -0,0 +1,90 @@
+@@ -0,0 +1,148 @@
 +# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 +
 +"""Selected-token log-probabilities fused with the vocab-parallel output projection.
@@ -20,6 +20,7 @@ index 0000000..676d417
 +
 +from dataclasses import dataclass
 +from functools import cache
++from typing import Optional
 +
 +import torch
 +
@@ -37,6 +38,53 @@ index 0000000..676d417
 +        needed_by="Liger fused selected-token log-probabilities",
 +    )
 +    return library.LigerFusedLinearScaledCrossEntropyTPFunction
++
++
++@cache
++def _configure_api():
++    return require(
++        "liger_kernel.ops.configure",
++        "configure",
++        min_version="0.8.6",
++        dist="liger-kernel",
++        needed_by="Liger fused selected-token log-probabilities",
++    )
++
++
++# Per-call token capacity reserved for Liger's native (CUTLASS + NVSHMEM) path, or None when the
++# native path was not configured and Liger runs its chunked torch fallback.
++_native_tokens: Optional[int] = None
++
++
++def configure_liger_selected_logprobs(
++    *, tp_group, max_tokens: int, hidden_size: int, local_vocab_size: int, bootstrap_group=None
++) -> bool:
++    """Set up Liger's native kernel for ``liger_selected_logprobs``; collective, call at setup.
++
++    The native path (bf16 on Hopper/Blackwell with liger-cute-kernels installed) bootstraps
++    NVSHMEM and sizes its symmetric workspace up front; that capacity cannot grow later. Every
++    rank of ``bootstrap_group`` (default: WORLD) must call this with the same capacities, passing
++    its own tensor-parallel group. ``max_tokens`` is the largest per-rank token count of one call
++    after the sequence-parallel gather; larger calls run in chunks of that size.
++
++    Returns False, with a warning from Liger, when liger-cute-kernels is missing or the GPU is
++    unsupported; the fused path then uses Liger's torch fallback, which needs no setup.
++    """
++    global _native_tokens
++    api = _configure_api()
++    configured = api.configure(
++        process_groups={"tp": tp_group},
++        bootstrap_group=bootstrap_group,
++        flsce=api.FusedLinearCrossEntropyConfig(
++            max_tokens=max_tokens,
++            hidden_size=hidden_size,
++            local_vocab_size=local_vocab_size,
++            group="tp",
++        ),
++    )
++    if configured:
++        _native_tokens = max_tokens
++    return configured
 +
 +
 +def check_liger_selected_logprobs_available() -> None:
@@ -90,26 +138,54 @@ index 0000000..676d417
 +    tokens = hidden_states.transpose(0, 1).reshape(b * s, h)
 +    if tokens.dtype != weight.dtype:
 +        tokens = tokens.to(weight.dtype)
-+    nll = _fused_linear_ce().apply(
-+        tokens, weight, labels.reshape(-1).to(torch.int64), tp_group
-+    )
++    labels = labels.reshape(-1).to(torch.int64)
++    # Only bf16 inputs take the native path; the fallback has no capacity limit.
++    capacity = _native_tokens if tokens.dtype == torch.bfloat16 else None
++    fused = _fused_linear_ce()
++    if capacity is None or b * s <= capacity:
++        nll = fused.apply(tokens, weight, labels, tp_group)
++    else:
++        nll = torch.cat(
++            [
++                fused.apply(tokens[i : i + capacity], weight, labels[i : i + capacity], tp_group)
++                for i in range(0, b * s, capacity)
++            ]
++        )
 +    return (-nll).view(b, s).to(context.out_dtype)
 diff --git a/megatron/rl/rl_utils.py b/megatron/rl/rl_utils.py
-index 33c167d..a5b8f95 100644
+index 33c167d..7ced34b 100644
 --- a/megatron/rl/rl_utils.py
 +++ b/megatron/rl/rl_utils.py
-@@ -64,6 +64,10 @@ from megatron.core.models.common.embeddings.rotary_pos_embedding import RotaryEm
+@@ -64,6 +64,11 @@ from megatron.core.models.common.embeddings.rotary_pos_embedding import RotaryEm
  from megatron.core.models.common.language_module.language_module import LanguageModule
  from megatron.core.num_microbatches_calculator import reconfigure_num_microbatches_calculator
  from megatron.core.optimizer import MegatronOptimizer
 +from megatron.core.ops.loss.liger_selected_logprobs import (
 +    SelectedLogprobsContext,
++    configure_liger_selected_logprobs,
 +    liger_selected_logprobs,
 +)
  from megatron.core.packed_seq_params import PackedSeqParams
  from megatron.core.pipeline_parallel import get_forward_backward_func
  from megatron.core.pipeline_parallel.utils import get_pp_last_rank, is_pp_last_stage
-@@ -1427,6 +1431,28 @@ def get_logprobs(model, tokens, position_ids, no_grad=False, sequence_packing=Fa
+@@ -702,6 +707,16 @@ def get_inference_interface(args, loop, model):
+     global _INFERENCE_INTERFACE
+     if _INFERENCE_INTERFACE is None:
+         _eager_train_comm_warmup()
++        cfg = get_run_config()
++        if cfg.rl.rl_logprobs_impl == "liger" and args.bf16:
++            # Collective over all ranks: size Liger's native kernel for one training micro-batch.
++            configure_liger_selected_logprobs(
++                tp_group=mpu.get_tensor_model_parallel_group(),
++                max_tokens=args.micro_batch_size * args.seq_length // args.context_parallel_size,
++                hidden_size=args.hidden_size,
++                local_vocab_size=cfg.tokenizer.padded_vocab_size
++                // args.tensor_model_parallel_size,
++            )
+         _INFERENCE_INTERFACE = loop.run_until_complete(
+             MegatronLocal.launch(
+                 model[0],
+@@ -1427,6 +1442,28 @@ def get_logprobs(model, tokens, position_ids, no_grad=False, sequence_packing=Fa
                      packed_seq_params,
                  )
  
@@ -138,7 +214,7 @@ index 33c167d..a5b8f95 100644
              with torch.no_grad() if no_grad else nullcontext():
                  logits_or_hidden_states = model(
                      tokens_in,
-@@ -1435,6 +1461,7 @@ def get_logprobs(model, tokens, position_ids, no_grad=False, sequence_packing=Fa
+@@ -1435,6 +1472,7 @@ def get_logprobs(model, tokens, position_ids, no_grad=False, sequence_packing=Fa
                      packed_seq_params=packed_seq_params_in,
                      runtime_gather_output=False,
                      fp32_output=fp32_output,
@@ -146,7 +222,7 @@ index 33c167d..a5b8f95 100644
                  )
  
              set_model_config_attribute(model, "flash_decode", flash_decode)
-@@ -1448,10 +1475,14 @@ def get_logprobs(model, tokens, position_ids, no_grad=False, sequence_packing=Fa
+@@ -1448,10 +1486,14 @@ def get_logprobs(model, tokens, position_ids, no_grad=False, sequence_packing=Fa
          tp_group = pg_collection.tp
          with nvtx_range("rl/log-softmax", time=True):
              # No one else reads the logits, the model's backward pass included: hand them over.
@@ -164,7 +240,7 @@ index 33c167d..a5b8f95 100644
                  # Differentiable all-gather so training pass can backprop through the reassembly.
                  # With no-grad, this acts as a plain all_gather.
                  gathered = torch.distributed.nn.functional.all_gather(
-@@ -1463,10 +1494,13 @@ def get_logprobs(model, tokens, position_ids, no_grad=False, sequence_packing=Fa
+@@ -1463,10 +1505,13 @@ def get_logprobs(model, tokens, position_ids, no_grad=False, sequence_packing=Fa
              else:
                  # We do not need logprobs for the n+1 token: the last position gets a dummy
                  # label and its logprob is dropped, as with context parallelism above.
@@ -202,25 +278,28 @@ index 68dc3aa..f5205e1 100644
      using environments that evaluate pass@k so we default to a lower number."""
 diff --git a/tests/unit_tests/ops/test_liger_selected_logprobs.py b/tests/unit_tests/ops/test_liger_selected_logprobs.py
 new file mode 100644
-index 0000000..caa0756
+index 0000000..3ef3639
 --- /dev/null
 +++ b/tests/unit_tests/ops/test_liger_selected_logprobs.py
-@@ -0,0 +1,144 @@
+@@ -0,0 +1,205 @@
 +# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 +
 +"""Liger fused selected-token log-probabilities against Megatron's vocab-parallel path."""
 +
 +import os
 +import sys
++from types import SimpleNamespace
 +
 +import pytest
 +import torch
 +
 +from megatron.core.models.gpt.gpt_layer_specs import get_gpt_layer_local_spec
++from megatron.core import parallel_state
 +from megatron.core.models.gpt.gpt_model import GPTModel
 +from megatron.core.ops.loss.liger_selected_logprobs import (
 +    SelectedLogprobsContext,
 +    check_liger_selected_logprobs_available,
++    configure_liger_selected_logprobs,
 +    liger_selected_logprobs,
 +)
 +from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
@@ -350,3 +429,61 @@ index 0000000..caa0756
 +            context=None,
 +            config=config,
 +        )
++
++
++@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
++def test_native_path_runs_in_chunks_past_capacity(monkeypatch):
++    """bf16 on Hopper/Blackwell with liger-cute-kernels: configured capacity, chunked calls."""
++    pytest.importorskip("liger_cute_kernels")
++    if Utils.world_size != 2:
++        pytest.skip("needs exactly 2 GPUs")
++    if torch.cuda.get_device_capability()[0] not in (9, 10):
++        pytest.skip("native path needs Hopper or Blackwell")
++    from megatron.core.ops.loss import liger_selected_logprobs as module
++
++    monkeypatch.setattr(module, "_native_tokens", None)
++    Utils.initialize_model_parallel(tensor_model_parallel_size=2)
++    try:
++        tp_group = parallel_state.get_tensor_model_parallel_group()
++        rank = torch.distributed.get_rank(tp_group)
++        s, b, h, vocab, capacity = 192, 2, 256, 4096, 128
++        assert configure_liger_selected_logprobs(
++            tp_group=tp_group, max_tokens=capacity, hidden_size=h, local_vocab_size=vocab // 2
++        )
++        generator = torch.Generator().manual_seed(11)
++        hidden = (torch.randn(s, b, h, generator=generator) * 0.5).bfloat16().cuda()
++        weight = (torch.randn(vocab, h, generator=generator) * 0.05).bfloat16().cuda()
++        labels = torch.randint(vocab, (b, s), generator=generator).cuda()
++        upstream = torch.randn(b, s, generator=generator).cuda()
++        local_weight = weight[rank * vocab // 2 : (rank + 1) * vocab // 2].clone()
++
++        real = module._fused_linear_ce()
++        calls = []
++
++        def apply(tokens, *rest):
++            calls.append(tokens.shape[0])
++            return real.apply(tokens, *rest)
++
++        monkeypatch.setattr(module, "_fused_linear_ce", lambda: SimpleNamespace(apply=apply))
++        x = hidden.clone().requires_grad_()
++        fused = liger_selected_logprobs(
++            hidden_states=x,
++            output_layer=SimpleNamespace(
++                tp_group=tp_group, sequence_parallel=False, bias=None, weight=local_weight
++            ),
++            output_weight=None,
++            context=SelectedLogprobsContext(labels, torch.float32),
++            config=SimpleNamespace(use_mup=False),
++        )
++        fused.backward(upstream)
++        assert calls == [capacity] * (s * b // capacity)
++
++        x_ref = hidden.float().requires_grad_()
++        logits = torch.einsum("sbh,vh->bsv", x_ref, weight.float())
++        reference = torch.log_softmax(logits, -1).gather(-1, labels[..., None])[..., 0]
++        reference.backward(upstream)
++
++        torch.testing.assert_close(fused, reference.detach(), atol=2e-2, rtol=1e-2)
++        torch.testing.assert_close(x.grad.float(), x_ref.grad, atol=2e-2, rtol=2e-2)
++    finally:
++        Utils.destroy_model_parallel()
