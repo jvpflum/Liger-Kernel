@@ -47,11 +47,13 @@ for M, I in [(8192, 14336), (8192, 11008)]:
     t_u = bench(lambda: mxfp8_quantize(F.silu(g) * u))
     t_ul = bench(lambda: mxfp8_quantize(LigerSiLUMulFunction.apply(g, u, 1.0, 1.0)))
     t_bf = bench(lambda: swiglu_mxfp8_backward(dh, g, u))
+    from liger_kernel.ops.swiglu import swiglu_backward
+    ga, ua = g.clone(), u.clone()
     def unfused_b():
-        s = torch.sigmoid(g.float()); dg = (dh.float()*u.float()*(s + g.float()*s*(1-s))).bfloat16(); du = (dh.float()*g.float()*s).bfloat16()
+        dg, du = swiglu_backward(ga, ua, dh)  # Liger bf16 backward (in place), then cast both
         mxfp8_quantize(dg); mxfp8_quantize(du)
     t_ub = bench(unfused_b)
-    print(f"swiglu->fp8 {M}x{I}: fwd fused {t_f*1e3:.0f}us vs liger-swiglu+cast {t_ul*1e3:.0f}us (torch+cast {t_u*1e3:.0f}us) | bwd fused {t_bf*1e3:.0f}us vs unfused {t_ub*1e3:.0f}us", flush=True)
+    print(f"swiglu->fp8 {M}x{I}: fwd fused {t_f*1e3:.0f}us vs liger-swiglu+cast {t_ul*1e3:.0f}us (torch+cast {t_u*1e3:.0f}us) | bwd fused {t_bf*1e3:.0f}us vs liger-bwd+2 casts {t_ub*1e3:.0f}us", flush=True)
 
 if not mxfp8_supported():
     print("no MX GEMM on this device; stopping"); sys.exit(0)
@@ -92,3 +94,47 @@ for M, H, I in [(8192, 4096, 14336), (16384, 4096, 14336), (8192, 8192, 28672)]:
         mems.append((fwd_held/2**20, (torch.cuda.max_memory_allocated()-base)/2**20)); del y
     fl = 6*M*H*I*3
     print(f"mlp M={M} H={H} I={I}: bf16(liger swiglu) {tb:.3f}ms ({fl/tb/1e9:.0f} TF) mxfp8 {tm:.3f}ms ({fl/tm/1e9:.0f} TF) speedup {tb/tm:.2f}x | act mem held {mems[0][0]:.0f}->{mems[1][0]:.0f} MiB, peak {mems[0][1]:.0f}->{mems[1][1]:.0f} MiB", flush=True)
+
+# ---- 5. torchao MXFP8 linear (if installed) ----
+try:
+    import torchao
+    from torchao.quantization import quantize_
+    from torchao.prototype.mx_formats import MXLinearConfig
+    for M, K, N in [(8192, 4096, 14336), (8192, 14336, 4096)]:
+        lin = torch.nn.Linear(K, N, bias=False, device=dev, dtype=torch.bfloat16)
+        cfg = None
+        for rec in ("mxfp8_cublas", "mxfp8_cublas_rceil"):
+            try:
+                cfg = MXLinearConfig.from_recipe_name(rec); break
+            except Exception:
+                pass
+        seq = torch.nn.Sequential(lin); quantize_(seq, config=cfg)
+        x = torch.randn(M, K, device=dev, dtype=torch.bfloat16, requires_grad=True); dy = torch.randn(M, N, device=dev, dtype=torch.bfloat16)
+        ta = bench(step(lambda: seq(x), [lin.weight], x, dy))
+        w = lin.weight.detach().clone().requires_grad_()
+        tm = bench(step(lambda: LigerMXFP8LinearFunction.apply(x, w, None), [w], x, dy))
+        print(f"vs torchao {torchao.__version__} ({rec}) linear {M}x{K}->{N}: torchao {ta:.3f}ms liger {tm:.3f}ms ({ta/tm:.2f}x)", flush=True)
+except Exception as e:
+    print(f"torchao comparison skipped: {type(e).__name__}: {str(e)[:200]}")
+
+# ---- 6. kernel breakdown for one MLP step ----
+from torch.profiler import profile, ProfilerActivity
+M, H, I = 8192, 4096, 14336
+x = torch.randn(M, H, device=dev, dtype=torch.bfloat16, requires_grad=True)
+ws = [(torch.randn(I, H, device=dev, dtype=torch.bfloat16)/H**0.5).requires_grad_() for _ in range(2)]
+wd = (torch.randn(H, I, device=dev, dtype=torch.bfloat16)/I**0.5).requires_grad_()
+dy = torch.randn(M, H, device=dev, dtype=torch.bfloat16)
+run = step(lambda: LigerMXFP8SwiGLUMLPFunction.apply(x, ws[0], ws[1], wd), ws + [wd], x, dy)
+for _ in range(3): run()
+torch.cuda.synchronize()
+with profile(activities=[ProfilerActivity.CUDA]) as prof:
+    for _ in range(5): run()
+    torch.cuda.synchronize()
+agg = {}
+for ev in prof.key_averages():
+    if ev.device_type.name == "CUDA" or getattr(ev, "self_device_time_total", 0) > 0:
+        agg[ev.key] = getattr(ev, "self_device_time_total", 0) / 5
+tot = sum(agg.values())
+print(f"MLP step GPU time {tot/1e3:.2f} ms; top kernels:")
+for k, v in sorted(agg.items(), key=lambda kv: -kv[1])[:12]:
+    print(f"  {v/1e3:7.3f} ms {100*v/tot:5.1f}%  {k[:110]}")
