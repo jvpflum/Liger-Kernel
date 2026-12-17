@@ -42,13 +42,10 @@ E4M3_MAX = 448.0
 # BLOCK_K columns (a power of two >= MX_BLOCK), and the warps per program. Picked per arch from a
 # sweep at 8192x14336 (dual cast + fused SwiGLU forward/backward); override with
 # LIGER_MXFP8_CAST_CONFIG="BLOCK_M,BLOCK_K,NUM_WARPS".
-#   B300 (sm_103): 32x128 / 4 warps is 1.2-1.5x faster than 64x128 / 4 (dual cast 196 vs 206-266 us,
-#   SwiGLU backward 492 vs 745 us).
-_CAST_CONFIGS = {
-    "blackwell": {"BLOCK_M": 32, "BLOCK_K": 128, "num_warps": 4},
-    "blackwell_ultra": {"BLOCK_M": 32, "BLOCK_K": 128, "num_warps": 4},
-}
-_DEFAULT_CAST_CONFIG = {"BLOCK_M": 64, "BLOCK_K": 128, "num_warps": 4}
+#   B300 (sm_103): 32x128 / 4 warps is best overall and 1.2-1.5x faster than 64x128 / 4 (dual cast
+#   196 vs 206-266 us, SwiGLU backward 492 vs 745 us). RTX 5090 (sm_120): within 1% of the best.
+_CAST_CONFIGS = {}
+_DEFAULT_CAST_CONFIG = {"BLOCK_M": 32, "BLOCK_K": 128, "num_warps": 4}
 _CAST_CONFIG = None  # resolved on first use
 
 
