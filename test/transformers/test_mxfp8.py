@@ -29,6 +29,26 @@ requires_mx_gemm = pytest.mark.skipif(
     not (device == "cuda" and mxfp8_supported()), reason="needs block-scaled FP8 GEMM (sm_100+)"
 )
 
+
+def _has_tma():
+    try:
+        from triton.tools.tensor_descriptor import TensorDescriptor  # noqa: F401
+    except ImportError:
+        return False
+    return _has_fp8_cast() and torch.cuda.get_device_capability() >= (9, 0)
+
+
+@pytest.fixture(params=["plain", "tma"])
+def cast_path(request, monkeypatch):
+    """Run a test through both the pointer-based and the TMA-descriptor cast kernels."""
+    import liger_kernel.ops.mxfp8 as mxfp8_ops
+
+    if request.param == "tma" and not _has_tma():
+        pytest.skip("TMA tensor descriptors need sm_90+ and a Triton with host descriptors")
+    monkeypatch.setattr(mxfp8_ops, "_USE_TMA", request.param == "tma")
+    return request.param
+
+
 SHAPES = [(64, 128), (128, 4096), (1000, 512), (7, 96), (4096, 1024)]
 
 
@@ -57,7 +77,7 @@ def _assert_operand_equal(out, ref, max_mismatch=0.0):
 @pytest.mark.parametrize("M, K", SHAPES)
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
 @pytest.mark.parametrize("rowwise, colwise", [(True, True), (True, False), (False, True)])
-def test_quantize_matches_reference(M, K, dtype, rowwise, colwise):
+def test_quantize_matches_reference(M, K, dtype, rowwise, colwise, cast_path):
     torch.manual_seed(0)
     # Spread magnitudes over many binades so blocks use very different scales.
     x = torch.randn(M, K, device=device) * torch.logspace(-4, 4, K, device=device)[None, :]
@@ -79,7 +99,7 @@ def test_quantize_roundtrip_error():
 
 
 @requires_fp8
-def test_quantize_special_values():
+def test_quantize_special_values(cast_path):
     x = torch.zeros(32, 64, device=device, dtype=torch.bfloat16)
     x[0, 0] = float("nan")
     x[1, 40] = float("inf")
@@ -117,7 +137,7 @@ def test_quantize_matches_torch(M, K):
 
 @requires_fp8
 @pytest.mark.parametrize("M, K", [(256, 1024), (1000, 2048), (40, 352)])
-def test_swiglu_forward_quant(M, K):
+def test_swiglu_forward_quant(M, K, cast_path):
     torch.manual_seed(0)
     g = torch.randn(M, K, device=device, dtype=torch.bfloat16) * 3
     u = torch.randn(M, K, device=device, dtype=torch.bfloat16)
@@ -130,7 +150,7 @@ def test_swiglu_forward_quant(M, K):
 
 @requires_fp8
 @pytest.mark.parametrize("M, K", [(256, 1024), (1000, 2048)])
-def test_swiglu_backward_quant(M, K):
+def test_swiglu_backward_quant(M, K, cast_path):
     torch.manual_seed(0)
     g = torch.randn(M, K, device=device, dtype=torch.bfloat16, requires_grad=True)
     u = torch.randn(M, K, device=device, dtype=torch.bfloat16, requires_grad=True)
@@ -143,7 +163,7 @@ def test_swiglu_backward_quant(M, K):
 
 
 @requires_fp8
-def test_swiglu_forward_quant_on_fused_buffer():
+def test_swiglu_forward_quant_on_fused_buffer(cast_path):
     torch.manual_seed(0)
     gu = torch.randn(300, 2 * 512, device=device, dtype=torch.bfloat16)
     g, u = gu[:, :512], gu[:, 512:]
@@ -157,7 +177,7 @@ def test_swiglu_forward_quant_on_fused_buffer():
 @requires_fp8
 @pytest.mark.parametrize("rows", [(256, 256), (96, 1000), (32, 64, 7)])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
-def test_quantize_stacked_matches_cat(rows, dtype):
+def test_quantize_stacked_matches_cat(rows, dtype, cast_path):
     torch.manual_seed(0)
     ts = [torch.randn(r, 384, device=device, dtype=dtype) * (i + 1) for i, r in enumerate(rows)]
     out = mxfp8_quantize_stacked(ts)
@@ -177,7 +197,7 @@ def _emulated_linear(x, w, dy):
 
 @requires_mx_gemm
 @pytest.mark.parametrize("M, K, N", [(256, 1024, 512), (1000, 4096, 1024), (8, 256, 4096), (4096, 2048, 8192)])
-def test_linear_matches_emulation(M, K, N):
+def test_linear_matches_emulation(M, K, N, cast_path):
     torch.manual_seed(0)
     x = torch.randn(M, K, device=device, dtype=torch.bfloat16, requires_grad=True)
     w = (torch.randn(N, K, device=device, dtype=torch.bfloat16) / K**0.5).requires_grad_()
@@ -217,7 +237,7 @@ def test_linear_module_close_to_bf16(bias, param_dtype):
 
 @requires_mx_gemm
 @pytest.mark.parametrize("hidden, inter, tokens", [(1024, 2816, 2048), (4096, 11008, 1024), (512, 1408, 1000)])
-def test_swiglu_mlp_close_to_bf16(hidden, inter, tokens):
+def test_swiglu_mlp_close_to_bf16(hidden, inter, tokens, cast_path):
     torch.manual_seed(0)
     config = LlamaConfig(hidden_size=hidden, intermediate_size=inter, hidden_act="silu")
     mlp = LigerMXFP8SwiGLUMLP(config).to(device=device, dtype=torch.bfloat16)

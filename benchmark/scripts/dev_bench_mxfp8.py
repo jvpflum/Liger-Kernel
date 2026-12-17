@@ -23,26 +23,29 @@ def sweep():
     M, K = 8192, 14336
     x = torch.randn(M, K, device=dev, dtype=torch.bfloat16); u = torch.randn_like(x); dh = torch.randn_like(x)
     rows = []
-    for bm, bk, nw in itertools.product([32, 64, 128], [64, 128, 256], [2, 4, 8]):
+    tma_opts = [False, True] if cap >= (9, 0) else [False]
+    for tma, bm, bk, nw in itertools.product(tma_opts, [32, 64, 128], [64, 128, 256], [2, 4, 8]):
         if bm * bk > 32768 or (bm * bk <= 2048 and nw == 8):
             continue
         mxm._CAST_CONFIG = {"BLOCK_M": bm, "BLOCK_K": bk, "num_warps": nw}
+        mxm._USE_TMA = tma
         try:
             t = [bench(lambda: mxfp8_quantize(x)), bench(lambda: mxfp8_quantize(x, colwise=False)),
                  bench(lambda: swiglu_mxfp8_forward(x, u)), bench(lambda: swiglu_mxfp8_backward(dh, x, u))]
         except Exception as e:
-            print(f"cfg {bm},{bk},{nw} failed: {type(e).__name__}"); continue
-        rows.append(((bm, bk, nw), t))
+            print(f"cfg tma={tma} {bm},{bk},{nw} failed: {type(e).__name__}: {str(e)[:120]}"); continue
+        rows.append(((("tma" if tma else "ptr"), bm, bk, nw), t))
     names = ["dual", "row", "swiglu_fwd", "swiglu_bwd"]
     for i, n in enumerate(names):
         best = sorted(rows, key=lambda r: r[1][i])[:3]
         print(f"sweep {n} {M}x{K}: " + "  ".join(f"{c}={t[i]*1e3:.0f}us" for c, t in best), flush=True)
     tot = sorted(rows, key=lambda r: r[1][0] + r[1][2] + r[1][3])
     print("sweep overall best (dual+swiglu fwd+bwd): " + "  ".join(f"{c}={sum(t[i] for i in (0,2,3))*1e3:.0f}us" for c, t in tot[:5]), flush=True)
-    print("sweep default (64,128,4): " + str([f"{v*1e3:.0f}" for v in dict(rows).get((64, 128, 4), [])]), flush=True)
-    bm, bk, nw = tot[0][0]
+    print("sweep ptr 32,128,4: " + str([f"{v*1e3:.0f}" for v in dict(rows).get(("ptr", 32, 128, 4), [])]), flush=True)
+    path, bm, bk, nw = tot[0][0]
     mxm._CAST_CONFIG = {"BLOCK_M": bm, "BLOCK_K": bk, "num_warps": nw}
-    print(f"using {mxm._CAST_CONFIG} for the rest", flush=True)
+    mxm._USE_TMA = path == "tma"
+    print(f"using {path} {mxm._CAST_CONFIG} for the rest", flush=True)
 if "--no-sweep" not in sys.argv:
     sweep()
 
