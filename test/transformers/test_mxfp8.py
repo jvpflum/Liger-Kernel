@@ -246,3 +246,49 @@ def test_fallback_on_unaligned_shapes():
     lin = LigerMXFP8Linear(100, 64, device=device, dtype=torch.bfloat16)
     x = torch.randn(3, 100, device=device, dtype=torch.bfloat16)
     torch.testing.assert_close(lin(x), F.linear(x, lin.weight, lin.bias))
+
+
+def test_apply_liger_mxfp8_patches_llama():
+    from transformers.models.llama.modeling_llama import LlamaForCausalLM
+
+    from liger_kernel.transformers.experimental import apply_liger_mxfp8
+
+    config = LlamaConfig(
+        hidden_size=128, intermediate_size=256, num_hidden_layers=2, num_attention_heads=4, vocab_size=512
+    )
+    model = LlamaForCausalLM(config)
+    names_before = {n for n, _ in model.named_parameters()}
+    apply_liger_mxfp8(model)
+    assert {n for n, _ in model.named_parameters()} == names_before
+    for layer in model.model.layers:
+        assert isinstance(layer.mlp, LigerMXFP8SwiGLUMLP)
+        for proj in ("q_proj", "k_proj", "v_proj", "o_proj"):
+            assert isinstance(getattr(layer.self_attn, proj), LigerMXFP8Linear)
+    assert type(model.lm_head) is torch.nn.Linear
+    # Off-Blackwell (or on CPU) the patched model must still run, in its original precision.
+    model(torch.randint(0, 512, (2, 16))).logits.sum().backward()
+
+
+@requires_mx_gemm
+def test_apply_liger_mxfp8_llama_training_step():
+    from transformers.models.llama.modeling_llama import LlamaForCausalLM
+
+    from liger_kernel.transformers.experimental import apply_liger_mxfp8
+
+    torch.manual_seed(0)
+    config = LlamaConfig(
+        hidden_size=512, intermediate_size=1408, num_hidden_layers=2, num_attention_heads=8, vocab_size=1024
+    )
+    ref = LlamaForCausalLM(config).to(device=device, dtype=torch.bfloat16)
+    mx = LlamaForCausalLM(config).to(device=device, dtype=torch.bfloat16)
+    mx.load_state_dict(ref.state_dict())
+    apply_liger_mxfp8(mx)
+    ids = torch.randint(0, 1024, (4, 256), device=device)
+    loss_ref = ref(ids, labels=ids).loss
+    loss_mx = mx(ids, labels=ids).loss
+    loss_ref.backward()
+    loss_mx.backward()
+    assert abs(loss_mx.item() - loss_ref.item()) < 0.02 * loss_ref.item()
+    g_ref = torch.cat([p.grad.flatten().float() for p in ref.parameters()])
+    g_mx = torch.cat([p.grad.flatten().float() for p in mx.parameters()])
+    assert torch.nn.functional.cosine_similarity(g_ref, g_mx, dim=0) > 0.98
