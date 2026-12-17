@@ -9,7 +9,7 @@ W=$HOME/liger-compile; rm -rf $W; mkdir -p $W; cd $W
 git clone -q https://github.com/jvpflum/Liger-Kernel lk && cd lk
 git fetch -q origin perf/compile-traceable-dispatch bench/compile-dispatch
 git show origin/bench/compile-dispatch:benchmark/scripts/bench_compile_dispatch.py > $W/bench.py
-git worktree add -q $W/main origin/perf/compile-traceable-dispatch~1
+git worktree add -q $W/main b8acbbe
 git worktree add -q $W/branch origin/perf/compile-traceable-dispatch
 for t in main branch; do
   echo "##### $t $(git -C $W/$t log -1 --format=%h)"
