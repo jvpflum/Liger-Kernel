@@ -132,6 +132,8 @@ def _rope_auto_select_ok(q: torch.Tensor) -> bool:
 @register_op(
     "rope",
     impl_name="nvidia-cutedsl",
+    # Under torch.compile the wrapper routes to the traceable Triton impl.
+    compile_traceable=True,
     capability=Capability(
         min_cc=(9, 0),
         modules=["cutlass.cute", "torch"],
@@ -178,11 +180,19 @@ def rope_cutedsl(
         raise ValueError(f"CuTe DSL rope has only mode='default'; got mode={mode!r}.")
     if q.shape[-1] % 2 != 0 or k.shape[-1] % 2 != 0:
         raise ValueError(f"CuTe DSL RoPE requires even q/k head dimensions; got q={q.shape[-1]}, k={k.shape[-1]}")
-    if not _rope_auto_select_ok(q) or cos.shape[-1] < q.shape[-1] or rotary_dim not in (None, q.shape[-1]):
+    if (
+        torch.compiler.is_compiling()
+        or not _rope_auto_select_ok(q)
+        or cos.shape[-1] < q.shape[-1]
+        or rotary_dim not in (None, q.shape[-1])
+    ):
         # Outside the measured win zone (small shapes / no-grad fwd-only /
         # fp32), partial RoPE (rotary_dim < head_dim) or cos/sin narrower than head_dim (an
         # explicit rotary_dim with non-duplicated cos/sin): Triton handles it -- keep it, silently
         # (neither backend was ever selected here, so this is plain routing).
+        # Under torch.compile, Triton too: its kernels are traced into the graph,
+        # while these rotate q/k storage in place, which a custom op could only
+        # express with an extra copy of q and k (the win zone here is ~5-10%).
         from liger_kernel.ops.backends._triton.rope import rope_triton
 
         return rope_triton(q, k, cos, sin, position_ids, unsqueeze_dim, mode=mode, rotary_dim=rotary_dim)

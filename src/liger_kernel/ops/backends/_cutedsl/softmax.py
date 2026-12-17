@@ -85,6 +85,7 @@ import liger_kernel.ops.backends._cutedsl._cute_lib.utils as utils
 from liger_kernel.backends import Capability
 from liger_kernel.backends import register_op
 from liger_kernel.backends.dispatch import emit_fallback_warning
+from liger_kernel.ops._nvidia_shared import is_dtensor as _is_dtensor
 from liger_kernel.ops._nvidia_shared import to_local_if_dtensor as _to_local_if_dtensor
 from liger_kernel.ops.backends._cutedsl._cute_lib.compile_utils import make_fake_tensor as fake_tensor
 from liger_kernel.ops.backends._cutedsl._cute_lib.dtype_map import torch2cute_dtype_map
@@ -506,6 +507,41 @@ class _LigerSoftmaxCuTeDSLFunction(torch.autograd.Function):
         return dX.view(ctx.input_shape)
 
 
+# ===========================================================================
+# torch.library custom ops (torch.compile path; see layer_norm.py)
+# ===========================================================================
+@torch.library.custom_op("liger::softmax_cutedsl_fwd", mutates_args=())
+def _softmax_fwd_op(x: Tensor) -> Tensor:
+    return _softmax_cutedsl_forward(x.contiguous())[0]
+
+
+@_softmax_fwd_op.register_fake
+def _(x):
+    return torch.empty(x.shape, dtype=x.dtype, device=x.device)
+
+
+@torch.library.custom_op("liger::softmax_cutedsl_bwd", mutates_args=())
+def _softmax_bwd_op(dy: Tensor, y: Tensor) -> Tensor:
+    return _softmax_cutedsl_backward(dy.contiguous(), y.contiguous())
+
+
+@_softmax_bwd_op.register_fake
+def _(dy, y):
+    return torch.empty(dy.shape, dtype=dy.dtype, device=dy.device)
+
+
+def _softmax_setup_context(ctx, inputs, output):
+    ctx.save_for_backward(output)
+
+
+def _softmax_backward(ctx, dy):
+    (y,) = ctx.saved_tensors
+    return _softmax_bwd_op(dy, y)
+
+
+_softmax_fwd_op.register_autograd(_softmax_backward, setup_context=_softmax_setup_context)
+
+
 _CUTEDSL_SOFTMAX_TOLERANCES = {
     torch.float16: {"atol_fwd": 5e-3, "atol_bwd": 5e-2, "rtol_fwd": 1e-3, "rtol_bwd": 1e-2},
     torch.bfloat16: {"atol_fwd": 2e-2, "atol_bwd": 1e-1, "rtol_fwd": 1e-2, "rtol_bwd": 2e-2},
@@ -516,6 +552,8 @@ _CUTEDSL_SOFTMAX_TOLERANCES = {
 @register_op(
     "softmax",
     impl_name="nvidia-cutedsl",
+    # Kernels run as liger:: custom ops under torch.compile.
+    compile_traceable=True,
     capability=Capability(
         min_cc=(9, 0),
         modules=["cutlass.cute", "torch"],
@@ -559,4 +597,10 @@ def softmax_cutedsl(
             fallback_reason,
         )
         return softmax_triton(x, mode=mode)
+    if torch.compiler.is_compiling():
+        if _is_dtensor(x):
+            from liger_kernel.ops.backends._triton.softmax import softmax_triton
+
+            return softmax_triton(x, mode=mode)
+        return _softmax_fwd_op(x)
     return _LigerSoftmaxCuTeDSLFunction.apply(x)

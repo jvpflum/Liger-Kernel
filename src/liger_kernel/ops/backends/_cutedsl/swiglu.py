@@ -505,6 +505,49 @@ class _LigerSwiGLUCuTeDSLFunction(torch.autograd.Function):
 
 
 # ===========================================================================
+# torch.library custom ops (torch.compile path; see layer_norm.py)
+# ===========================================================================
+@torch.library.custom_op("liger::swiglu_cutedsl_fwd", mutates_args=())
+def _swiglu_fwd_op(a: Tensor, b: Tensor, gate_multiplier: float, down_multiplier: float) -> Tensor:
+    return _swiglu_cutedsl_forward(a.contiguous(), b.contiguous(), gate_multiplier, down_multiplier)[2]
+
+
+@_swiglu_fwd_op.register_fake
+def _(a, b, gate_multiplier, down_multiplier):
+    return torch.empty(a.shape, dtype=a.dtype, device=a.device)
+
+
+@torch.library.custom_op("liger::swiglu_cutedsl_bwd", mutates_args=())
+def _swiglu_bwd_op(
+    dc: Tensor, a: Tensor, b: Tensor, gate_multiplier: float, down_multiplier: float
+) -> Tuple[Tensor, Tensor]:
+    a = a.contiguous()
+    a_eff = a * gate_multiplier if gate_multiplier != 1.0 else a
+    return _swiglu_cutedsl_backward(dc.contiguous(), a_eff, b.contiguous(), gate_multiplier, down_multiplier)
+
+
+@_swiglu_bwd_op.register_fake
+def _(dc, a, b, gate_multiplier, down_multiplier):
+    return torch.empty(a.shape, dtype=a.dtype, device=a.device), torch.empty(b.shape, dtype=b.dtype, device=b.device)
+
+
+def _swiglu_setup_context(ctx, inputs, output):
+    a, b, gate_multiplier, down_multiplier = inputs
+    ctx.save_for_backward(a, b)
+    ctx.gate_multiplier = gate_multiplier
+    ctx.down_multiplier = down_multiplier
+
+
+def _swiglu_backward(ctx, dc):
+    a, b = ctx.saved_tensors
+    da, db = _swiglu_bwd_op(dc, a, b, ctx.gate_multiplier, ctx.down_multiplier)
+    return da, db, None, None
+
+
+_swiglu_fwd_op.register_autograd(_swiglu_backward, setup_context=_swiglu_setup_context)
+
+
+# ===========================================================================
 # Public registration
 # ===========================================================================
 _CUTEDSL_SWIGLU_TOLERANCES = {
@@ -522,6 +565,8 @@ _CUTEDSL_SWIGLU_TOLERANCES = {
 @register_op(
     "swiglu",
     impl_name="nvidia-cutedsl",
+    # Kernels run as liger:: custom ops under torch.compile.
+    compile_traceable=True,
     capability=Capability(
         min_cc=(9, 0),
         modules=["cutlass.cute", "torch"],
@@ -561,4 +606,6 @@ def swiglu_cutedsl(
         from liger_kernel.ops.swiglu import LigerSiLUMulFunction
 
         return LigerSiLUMulFunction.apply(a, b, float(gate_multiplier), float(down_multiplier))
+    if torch.compiler.is_compiling():
+        return _swiglu_fwd_op(a, b, float(gate_multiplier), float(down_multiplier))
     return _LigerSwiGLUCuTeDSLFunction.apply(a, b, float(gate_multiplier), float(down_multiplier))

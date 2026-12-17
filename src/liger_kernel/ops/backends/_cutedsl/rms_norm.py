@@ -113,6 +113,7 @@ from liger_kernel.backends.dispatch import emit_fallback_warning
 from liger_kernel.ops._nvidia_shared import CASTING_MODE_GEMMA as _CASTING_MODE_GEMMA
 from liger_kernel.ops._nvidia_shared import CASTING_MODE_LLAMA as _CASTING_MODE_LLAMA
 from liger_kernel.ops._nvidia_shared import STR_TO_CASTING_MODE as _str_to_casting_mode
+from liger_kernel.ops._nvidia_shared import is_dtensor as _is_dtensor
 from liger_kernel.ops._nvidia_shared import to_local_if_dtensor as _to_local_if_dtensor
 from liger_kernel.ops.backends._cutedsl._cute_lib.compile_utils import make_fake_tensor as fake_tensor
 from liger_kernel.ops.backends._cutedsl._cute_lib.dtype_map import torch2cute_dtype_map
@@ -574,34 +575,11 @@ def _get_bwd_kernel(
 # ===========================================================================
 # Host-side launchers and autograd Function
 # ===========================================================================
-def _rms_norm_cutedsl_forward(
-    x: Tensor,
-    weight: Optional[Tensor],
-    eps: float,
-    offset: float,
-    casting_mode: int,
-) -> Tuple[Tensor, Tensor, Optional[Tensor], Tensor]:
-    """Forward via the inlined ``_cute_lib.rmsnorm_fwd``.
-
-    Returns ``(Y, X_flat, W_kernel, RSTD)``. ``W_kernel`` is the weight
-    passed to the kernel (raw weight for Gemma, pre-added otherwise), kept around for
-    the inline backward. ``RSTD`` is fp32 (the kernel always produces it
-    in fp32 when ``store_rstd=True``).
-    """
-    shape = x.shape
-    N = shape[-1]
-
-    # The Quack fwd kernel promotes x/w to fp32 in-register
-    # (``tXrX.load().to(cute.Float32)`` in ``_cute_lib/rmsnorm_fwd.py``) and
-    # bf16/fp16->fp32 up-casts are EXACT, so for uniform-dtype gemma calls the
-    # host-side fp32 promotion changes only HOW the kernel's fp32 stream is
-    # produced, not its values: the in-register fp32 tensor is the same either
-    # way. It costs a full (M,N) fp32 copy of x, a 2x wider x read inside the
-    # kernel, an (M,N) fp32 round trip for out, plus (via the backward's
-    # ``needs_dtype_bridge``) a full dy up-cast and an fp32 dx round trip.
-    # ``casting_mode="none"`` already runs exactly this no-promotion path.
-    # Keep the host promotion ONLY for mixed-dtype gemma calls (e.g. bf16 x
-    # with an fp32 weight), matching Triton's forced-fp32 gemma math.
+def _rms_norm_cutedsl_kernel_inputs(
+    x: Tensor, weight: Optional[Tensor], offset: float, casting_mode: int
+) -> Tuple[Tensor, Optional[Tensor]]:
+    """Return ``(x_flat, w_kernel)``: what the forward hands the kernel (see the forward)."""
+    N = x.shape[-1]
     _promote_gemma_fp32 = (
         casting_mode == _CASTING_MODE_GEMMA
         and x.dtype != torch.float32
@@ -617,9 +595,6 @@ def _rms_norm_cutedsl_forward(
         x_in = x
     x_flat = x_in.view(-1, N).contiguous()
 
-    # Gemma adds offset after promoting the loaded weight to FP32 in the
-    # kernel. Other modes retain their existing host-side rounding.
-    weight_offset = offset if casting_mode == _CASTING_MODE_GEMMA else 0.0
     if weight is not None:
         if offset != 0.0 and casting_mode != _CASTING_MODE_GEMMA:
             w_kernel = weight + offset
@@ -633,6 +608,42 @@ def _rms_norm_cutedsl_forward(
         w_kernel = w_kernel.contiguous()
     else:
         w_kernel = None
+
+    return x_flat, w_kernel
+
+
+def _rms_norm_cutedsl_forward(
+    x: Tensor,
+    weight: Optional[Tensor],
+    eps: float,
+    offset: float,
+    casting_mode: int,
+) -> Tuple[Tensor, Tensor, Optional[Tensor], Tensor]:
+    """Forward via the inlined ``_cute_lib.rmsnorm_fwd``.
+
+    Returns ``(Y, X_flat, W_kernel, RSTD)``. ``W_kernel`` is the weight
+    passed to the kernel (raw weight for Gemma, pre-added otherwise), kept around for
+    the inline backward. ``RSTD`` is fp32 (the kernel always produces it
+    in fp32 when ``store_rstd=True``).
+    """
+    shape = x.shape
+
+    # (Host-side prep lives in ``_rms_norm_cutedsl_kernel_inputs``.)
+    # The Quack fwd kernel promotes x/w to fp32 in-register
+    # (``tXrX.load().to(cute.Float32)`` in ``_cute_lib/rmsnorm_fwd.py``) and
+    # bf16/fp16->fp32 up-casts are EXACT, so for uniform-dtype gemma calls the
+    # host-side fp32 promotion changes only HOW the kernel's fp32 stream is
+    # produced, not its values: the in-register fp32 tensor is the same either
+    # way. It costs a full (M,N) fp32 copy of x, a 2x wider x read inside the
+    # kernel, an (M,N) fp32 round trip for out, plus (via the backward's
+    # ``needs_dtype_bridge``) a full dy up-cast and an fp32 dx round trip.
+    # ``casting_mode="none"`` already runs exactly this no-promotion path.
+    # Keep the host promotion ONLY for mixed-dtype gemma calls (e.g. bf16 x
+    # with an fp32 weight), matching Triton's forced-fp32 gemma math.
+    x_flat, w_kernel = _rms_norm_cutedsl_kernel_inputs(x, weight, offset, casting_mode)
+    # Gemma adds offset after promoting the loaded weight to FP32 in the
+    # kernel. Other modes retain their existing host-side rounding.
+    weight_offset = offset if casting_mode == _CASTING_MODE_GEMMA else 0.0
 
     out, _residual_out, rstd = _cutedsl_rmsnorm_fwd(
         x_flat,
@@ -825,6 +836,68 @@ class _LigerRMSNormCuTeDSLFunction(torch.autograd.Function):
 
 
 # ===========================================================================
+# torch.library custom ops (torch.compile path; see layer_norm.py)
+#
+# ``in_place`` is ignored here (a custom op may not reuse dY's storage), which
+# only changes memory reuse, not results.
+# ===========================================================================
+@torch.library.custom_op("liger::rms_norm_cutedsl_fwd", mutates_args=())
+def _rms_fwd_op(
+    x: Tensor, weight: Optional[Tensor], eps: float, offset: float, casting_mode: int
+) -> Tuple[Tensor, Tensor]:
+    y, _x_flat, _w_kernel, rstd = _rms_norm_cutedsl_forward(
+        x.contiguous(), weight.contiguous() if weight is not None else None, eps, offset, casting_mode
+    )
+    return y, rstd
+
+
+@_rms_fwd_op.register_fake
+def _(x, weight, eps, offset, casting_mode):
+    M = x.numel() // x.shape[-1]
+    return torch.empty(x.shape, dtype=x.dtype, device=x.device), x.new_empty((M,), dtype=torch.float32)
+
+
+@torch.library.custom_op("liger::rms_norm_cutedsl_bwd", mutates_args=())
+def _rms_bwd_op(
+    dy: Tensor, x: Tensor, weight: Optional[Tensor], rstd: Tensor, offset: float, casting_mode: int
+) -> Tuple[Tensor, Tensor]:
+    # Rebuild exactly what the forward handed the kernel (x_flat / w_kernel).
+    x_flat, w_kernel = _rms_norm_cutedsl_kernel_inputs(
+        x.contiguous(), weight.contiguous() if weight is not None else None, offset, casting_mode
+    )
+    weight_offset = offset if casting_mode == _CASTING_MODE_GEMMA else 0.0
+    dx, dw = _rms_norm_cutedsl_backward(
+        dy.contiguous(), x_flat, w_kernel, rstd, False, casting_mode, weight_offset=weight_offset
+    )
+    dw = dw.to(weight.dtype) if weight is not None else dy.new_empty((0,))
+    return dx, dw
+
+
+@_rms_bwd_op.register_fake
+def _(dy, x, weight, rstd, offset, casting_mode):
+    dw = torch.empty_like(weight) if weight is not None else dy.new_empty((0,))
+    return torch.empty(dy.shape, dtype=dy.dtype, device=dy.device), dw
+
+
+def _rms_setup_context(ctx, inputs, output):
+    x, weight, _eps, offset, casting_mode = inputs
+    _y, rstd = output
+    ctx.save_for_backward(x, weight, rstd)
+    ctx.offset = offset
+    ctx.casting_mode = casting_mode
+    ctx.has_weight = weight is not None
+
+
+def _rms_backward(ctx, dy, _drstd):
+    x, weight, rstd = ctx.saved_tensors
+    dx, dw = _rms_bwd_op(dy, x, weight if ctx.has_weight else None, rstd, ctx.offset, ctx.casting_mode)
+    return dx, (dw if ctx.has_weight else None), None, None, None
+
+
+_rms_fwd_op.register_autograd(_rms_backward, setup_context=_rms_setup_context)
+
+
+# ===========================================================================
 # Public registration
 # ===========================================================================
 _CUTEDSL_TOLERANCES = {
@@ -837,6 +910,8 @@ _CUTEDSL_TOLERANCES = {
 @register_op(
     "rms_norm",
     impl_name="nvidia-cutedsl",
+    # Kernels run as liger:: custom ops under torch.compile.
+    compile_traceable=True,
     capability=Capability(
         min_cc=(9, 0),
         modules=["cutlass.cute", "torch"],
@@ -892,4 +967,7 @@ def rms_norm_cutedsl(
             row_mode,
             mode=mode,
         )
+    if torch.compiler.is_compiling() and not (_is_dtensor(x) or _is_dtensor(weight)):
+        casting_mode_int = casting_mode if isinstance(casting_mode, int) else _str_to_casting_mode[casting_mode]
+        return _rms_fwd_op(x, weight, eps, offset, casting_mode_int)[0]
     return _LigerRMSNormCuTeDSLFunction.apply(x, weight, eps, offset, casting_mode, in_place, row_mode)
