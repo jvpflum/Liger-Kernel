@@ -84,7 +84,7 @@ def test_rms_norm_custom_op(cute, dtype, casting_mode, offset):
     torch.library.opcheck(mod._rms_fwd_op, (x, w, 1e-6, offset, STR_TO_CASTING_MODE[casting_mode]))
 
     def f(x, w):
-        y = rms_norm(x, w, 1e-6, offset, casting_mode, impl="nvidia-cutedsl")
+        y = rms_norm(x, w, 1e-6, offset=offset, casting_mode=casting_mode, impl="nvidia-cutedsl")
         return torch.nn.functional.gelu(y).float().square().mean()
 
     _compile_matches_eager(f, (x, w), dtype)
