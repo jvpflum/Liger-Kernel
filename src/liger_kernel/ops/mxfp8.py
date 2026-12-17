@@ -33,16 +33,36 @@ import torch
 import triton
 import triton.language as tl
 
+from liger_kernel.utils import infer_device_arch
+
 MX_BLOCK = 32
 E4M3_MAX = 448.0
 
 # Cast tile: BLOCK_M rows (a multiple of MX_BLOCK, each 32-row slab is one column-wise block) by
-# BLOCK_K columns (a power of two >= MX_BLOCK), and the warps per program. Override with
+# BLOCK_K columns (a power of two >= MX_BLOCK), and the warps per program. Picked per arch from a
+# sweep at 8192x14336 (dual cast + fused SwiGLU forward/backward); override with
 # LIGER_MXFP8_CAST_CONFIG="BLOCK_M,BLOCK_K,NUM_WARPS".
-_CAST_CONFIG = {"BLOCK_M": 64, "BLOCK_K": 128, "num_warps": 4}
-if os.environ.get("LIGER_MXFP8_CAST_CONFIG"):
-    _bm, _bk, _nw = (int(v) for v in os.environ["LIGER_MXFP8_CAST_CONFIG"].split(","))
-    _CAST_CONFIG = {"BLOCK_M": _bm, "BLOCK_K": _bk, "num_warps": _nw}
+#   B300 (sm_103): 32x128 / 4 warps is 1.2-1.5x faster than 64x128 / 4 (dual cast 196 vs 206-266 us,
+#   SwiGLU backward 492 vs 745 us).
+_CAST_CONFIGS = {
+    "blackwell": {"BLOCK_M": 32, "BLOCK_K": 128, "num_warps": 4},
+    "blackwell_ultra": {"BLOCK_M": 32, "BLOCK_K": 128, "num_warps": 4},
+}
+_DEFAULT_CAST_CONFIG = {"BLOCK_M": 64, "BLOCK_K": 128, "num_warps": 4}
+_CAST_CONFIG = None  # resolved on first use
+
+
+def _cast_config():
+    global _CAST_CONFIG
+    if _CAST_CONFIG is None:
+        env = os.environ.get("LIGER_MXFP8_CAST_CONFIG")
+        if env:
+            bm, bk, nw = (int(v) for v in env.split(","))
+            _CAST_CONFIG = {"BLOCK_M": bm, "BLOCK_K": bk, "num_warps": nw}
+        else:
+            _CAST_CONFIG = _CAST_CONFIGS.get(infer_device_arch(), _DEFAULT_CAST_CONFIG)
+    return _CAST_CONFIG
+
 
 _PROLOGUE_NONE = 0
 _PROLOGUE_SWIGLU = 1
@@ -376,7 +396,7 @@ def _check_inner(K):
 
 
 def _grid(M, K):
-    return (triton.cdiv(M, _CAST_CONFIG["BLOCK_M"]), triton.cdiv(K, _CAST_CONFIG["BLOCK_K"]))
+    return (triton.cdiv(M, _cast_config()["BLOCK_M"]), triton.cdiv(K, _cast_config()["BLOCK_K"]))
 
 
 def _launch_quantize(x, u, ld_x, M, K, out, row0, rowwise, colwise, prologue):
@@ -417,7 +437,7 @@ def _launch_quantize(x, u, ld_x, M, K, out, row0, rowwise, colwise, prologue):
         PROLOGUE=prologue,
         ROWWISE=rowwise,
         COLWISE=colwise,
-        **_CAST_CONFIG,
+        **_cast_config(),
     )
 
 
@@ -501,7 +521,7 @@ def swiglu_mxfp8_backward(dh: torch.Tensor, gate: torch.Tensor, up: torch.Tensor
         K,
         ROWWISE=rowwise,
         COLWISE=colwise,
-        **_CAST_CONFIG,
+        **_cast_config(),
     )
     return out
 
