@@ -49,30 +49,6 @@ _DEFAULT_CAST_CONFIG = {"BLOCK_M": 32, "BLOCK_K": 128, "num_warps": 4}
 _CAST_CONFIG = None  # resolved on first use
 
 
-_USE_TMA = None  # resolved on first use
-
-
-def _use_tma(device) -> bool:
-    """Cast through TMA tensor descriptors (sm_90+, Triton host descriptors). LIGER_MXFP8_TMA=0/1."""
-    global _USE_TMA
-    if _USE_TMA is None:
-        try:
-            from triton.tools.tensor_descriptor import TensorDescriptor  # noqa: F401
-
-            ok = torch.cuda.is_available() and torch.version.hip is None
-            ok = ok and torch.cuda.get_device_capability(device) >= (9, 0)
-        except ImportError:
-            ok = False
-        _USE_TMA = ok and os.environ.get("LIGER_MXFP8_TMA", "0") == "1"
-    return _USE_TMA
-
-
-def _desc(t, shape, block):
-    from triton.tools.tensor_descriptor import TensorDescriptor
-
-    return TensorDescriptor(t, list(shape), [t.stride(0), 1], list(block))
-
-
 def _cast_config():
     global _CAST_CONFIG
     if _CAST_CONFIG is None:
@@ -399,134 +375,6 @@ def _swiglu_bwd_math(dh, g, u):
     return dg, du
 
 
-# TMA variant: tiles move through tensor descriptors (bulk async copies) instead of per-thread
-# loads/stores. The transposed column-wise tile is the expensive store of the plain kernel: TMA
-# writes it from shared memory in full 32-byte rows and clips edges in hardware, so the masked
-# scattered store disappears. Each descriptor covers exactly its destination region, so a tile
-# hanging past an edge is clipped instead of spilling into a neighboring operand.
-
-
-@triton.jit
-def _tma_store_operand(
-    x,
-    pid_m,
-    pid_k,
-    M,
-    M_pad,
-    K,
-    q_desc,
-    s_ptr,
-    s_row0,
-    s_kb0,
-    s_groups,
-    qt_desc,
-    st_ptr,
-    st_row0,
-    st_kb0,
-    st_groups,
-    ROWWISE: tl.constexpr,
-    COLWISE: tl.constexpr,
-    BLOCK_M: tl.constexpr,
-    BLOCK_K: tl.constexpr,
-):
-    if ROWWISE:
-        q, e = _rowwise_quant(x, BLOCK_M, BLOCK_K)
-        q_desc.store([pid_m * BLOCK_M, pid_k * BLOCK_K], q.to(tl.float8e4nv))
-        _store_row_scales(e, pid_m, pid_k, M, K, s_ptr, s_row0, s_kb0, s_groups, BLOCK_M, BLOCK_K)
-    if COLWISE:
-        qt, e = _colwise_quant(x, BLOCK_M, BLOCK_K)
-        qt_desc.store([pid_k * BLOCK_K, pid_m * BLOCK_M], qt.to(tl.float8e4nv))
-        _store_col_scales(e, pid_m, pid_k, M_pad, K, st_ptr, st_row0, st_kb0, st_groups, BLOCK_M, BLOCK_K)
-
-
-@triton.jit
-def _mxfp8_cast_tma_kernel(
-    x_desc,
-    u_desc,
-    dh_desc,
-    q_desc,
-    s_ptr,
-    s_row0,
-    s_kb0,
-    s_groups,
-    qt_desc,
-    st_ptr,
-    st_row0,
-    st_kb0,
-    st_groups,
-    q2_desc,
-    s2_kb0,
-    qt2_desc,
-    st2_row0,
-    M,
-    M_pad,
-    K,
-    PROLOGUE: tl.constexpr,
-    ROWWISE: tl.constexpr,
-    COLWISE: tl.constexpr,
-    BLOCK_M: tl.constexpr,
-    BLOCK_K: tl.constexpr,
-):
-    """PROLOGUE 0: cast x. 1: cast silu(x) * u. 2: SwiGLU backward from (dh, g=x, u), casting
-    d_gate into (q_desc, qt_desc) and d_up into (q2_desc, qt2_desc)."""
-    pid_m = tl.program_id(0)
-    pid_k = tl.program_id(1)
-    r0 = pid_m * BLOCK_M
-    c0 = pid_k * BLOCK_K
-    x = x_desc.load([r0, c0]).to(tl.float32)
-    if PROLOGUE == 1:
-        u = u_desc.load([r0, c0]).to(tl.float32)
-        x = x * tl.sigmoid(x) * u
-    if PROLOGUE == 2:
-        u = u_desc.load([r0, c0]).to(tl.float32)
-        dh = dh_desc.load([r0, c0]).to(tl.float32)
-        x, du = _swiglu_bwd_math(dh, x, u)
-        _tma_store_operand(
-            du,
-            pid_m,
-            pid_k,
-            M,
-            M_pad,
-            K,
-            q2_desc,
-            s_ptr,
-            s_row0,
-            s2_kb0,
-            s_groups,
-            qt2_desc,
-            st_ptr,
-            st2_row0,
-            st_kb0,
-            st_groups,
-            ROWWISE,
-            COLWISE,
-            BLOCK_M,
-            BLOCK_K,
-        )
-    _tma_store_operand(
-        x,
-        pid_m,
-        pid_k,
-        M,
-        M_pad,
-        K,
-        q_desc,
-        s_ptr,
-        s_row0,
-        s_kb0,
-        s_groups,
-        qt_desc,
-        st_ptr,
-        st_row0,
-        st_kb0,
-        st_groups,
-        ROWWISE,
-        COLWISE,
-        BLOCK_M,
-        BLOCK_K,
-    )
-
-
 # -----------------------------------------------------------------------------
 # Python wrappers
 # -----------------------------------------------------------------------------
@@ -579,51 +427,8 @@ def _grid(M, K):
     return (triton.cdiv(M, _cast_config()["BLOCK_M"]), triton.cdiv(K, _cast_config()["BLOCK_K"]))
 
 
-def _launch_quantize_tma(x, u, M, K, out, row0, rowwise, colwise, prologue):
-    cfg = _cast_config()
-    bm, bk = cfg["BLOCK_M"], cfg["BLOCK_K"]
-    full_K = out.shape[1]
-    M_pad = _round_up(M, MX_BLOCK)
-    x_desc = _desc(x, (M, K), (bm, bk))
-    u_desc = _desc(u, (M, K), (bm, bk)) if u is not None else x_desc
-    q_desc = _desc(out.data[row0 : row0 + M], (M, K), (bm, bk)) if rowwise else x_desc
-    qt_desc = _desc(out.data_t[:, row0 : row0 + M_pad], (K, M_pad), (bk, bm)) if colwise else x_desc
-    s = out.scale if rowwise else x
-    st = out.scale_t if colwise else x
-    s_groups = _cdiv(full_K // MX_BLOCK, 4) if rowwise else 0
-    st_groups = _cdiv(out.data_t.shape[1] // MX_BLOCK, 4) if colwise else 0
-    _mxfp8_cast_tma_kernel[_grid(M, K)](
-        x_desc,
-        u_desc,
-        x_desc,
-        q_desc,
-        s,
-        row0,
-        0,
-        s_groups,
-        qt_desc,
-        st,
-        0,
-        row0 // MX_BLOCK,
-        st_groups,
-        x_desc,
-        0,
-        x_desc,
-        0,
-        M,
-        M_pad,
-        K,
-        PROLOGUE=prologue,
-        ROWWISE=rowwise,
-        COLWISE=colwise,
-        **cfg,
-    )
-
-
 def _launch_quantize(x, u, ld_x, M, K, out, row0, rowwise, colwise, prologue):
     """Quantize ``[M, K]`` rows ``row0 .. row0 + M`` of the stacked operand ``out``."""
-    if _use_tma(x.device):
-        return _launch_quantize_tma(x, u, M, K, out, row0, rowwise, colwise, prologue)
     full_M, full_K = out.shape
     M_pad = _round_up(M, MX_BLOCK)
     dummy = x
@@ -725,41 +530,6 @@ def swiglu_mxfp8_backward(dh: torch.Tensor, gate: torch.Tensor, up: torch.Tensor
     if M == 0:
         return out
     M_pad = _round_up(M, MX_BLOCK)
-    if _use_tma(dh.device):
-        cfg = _cast_config()
-        bm, bk = cfg["BLOCK_M"], cfg["BLOCK_K"]
-        g_desc = _desc(gate, (M, K), (bm, bk))
-        q_desc = _desc(out.data[:, :K], (M, K), (bm, bk)) if rowwise else g_desc
-        q2_desc = _desc(out.data[:, K:], (M, K), (bm, bk)) if rowwise else g_desc
-        qt_desc = _desc(out.data_t[:K], (K, M_pad), (bk, bm)) if colwise else g_desc
-        qt2_desc = _desc(out.data_t[K:], (K, M_pad), (bk, bm)) if colwise else g_desc
-        _mxfp8_cast_tma_kernel[_grid(M, K)](
-            g_desc,
-            _desc(up, (M, K), (bm, bk)),
-            _desc(dh, (M, K), (bm, bk)),
-            q_desc,
-            out.scale if rowwise else dh,
-            0,
-            0,
-            _cdiv(2 * K // MX_BLOCK, 4),
-            qt_desc,
-            out.scale_t if colwise else dh,
-            0,
-            0,
-            _cdiv(M_pad // MX_BLOCK, 4),
-            q2_desc,
-            K // MX_BLOCK,
-            qt2_desc,
-            K,
-            M,
-            M_pad,
-            K,
-            PROLOGUE=2,
-            ROWWISE=rowwise,
-            COLWISE=colwise,
-            **cfg,
-        )
-        return out
     d = dh
     _swiglu_mxfp8_backward_kernel[_grid(M, K)](
         dh,
