@@ -8,6 +8,7 @@ from liger_kernel.ops.mxfp8 import LigerMXFP8LinearFunction
 from liger_kernel.ops.mxfp8 import mxfp8_dequantize_reference
 from liger_kernel.ops.mxfp8 import mxfp8_quantize
 from liger_kernel.ops.mxfp8 import mxfp8_quantize_reference
+from liger_kernel.ops.mxfp8 import mxfp8_quantize_stacked
 from liger_kernel.ops.mxfp8 import mxfp8_supported
 from liger_kernel.ops.mxfp8 import swiglu_mxfp8_backward
 from liger_kernel.ops.mxfp8 import swiglu_mxfp8_forward
@@ -136,9 +137,31 @@ def test_swiglu_backward_quant(M, K):
     dh = torch.randn(M, K, device=device, dtype=torch.bfloat16)
     gf, uf = g.detach().float().requires_grad_(), u.detach().float().requires_grad_()
     (F.silu(gf) * uf).backward(dh.float())
-    dg, du = swiglu_mxfp8_backward(dh, g.detach(), u.detach())
-    _assert_operand_equal(dg, mxfp8_quantize_reference(gf.grad), max_mismatch=1e-3)
-    _assert_operand_equal(du, mxfp8_quantize_reference(uf.grad), max_mismatch=1e-3)
+    dgu = swiglu_mxfp8_backward(dh, g.detach(), u.detach())
+    ref = mxfp8_quantize_reference(torch.cat([gf.grad, uf.grad], dim=1))
+    _assert_operand_equal(dgu, ref, max_mismatch=1e-3)
+
+
+@requires_fp8
+def test_swiglu_forward_quant_on_fused_buffer():
+    torch.manual_seed(0)
+    gu = torch.randn(300, 2 * 512, device=device, dtype=torch.bfloat16)
+    g, u = gu[:, :512], gu[:, 512:]
+    out = swiglu_mxfp8_forward(g, u)
+    ref = mxfp8_quantize_reference(F.silu(g.float()) * u.float())
+    _assert_operand_equal(out, ref, max_mismatch=1e-3)
+    dh = torch.randn(300, 512, device=device, dtype=torch.bfloat16)
+    _assert_operand_equal(swiglu_mxfp8_backward(dh, g, u), swiglu_mxfp8_backward(dh, g.contiguous(), u.contiguous()))
+
+
+@requires_fp8
+@pytest.mark.parametrize("rows", [(256, 256), (96, 1000), (32, 64, 7)])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+def test_quantize_stacked_matches_cat(rows, dtype):
+    torch.manual_seed(0)
+    ts = [torch.randn(r, 384, device=device, dtype=dtype) * (i + 1) for i, r in enumerate(rows)]
+    out = mxfp8_quantize_stacked(ts)
+    _assert_operand_equal(out, mxfp8_quantize_reference(torch.cat(ts, dim=0)))
 
 
 def _emulated_linear(x, w, dy):

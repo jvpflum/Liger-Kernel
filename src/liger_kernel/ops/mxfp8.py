@@ -10,15 +10,18 @@ and column-wise (32x1 blocks, stored transposed):
     dgrad  dX = dY @ W     dY row-wise,      W column-wise
     wgrad  dW = dY^T @ X   dY column-wise,   X column-wise
 
-The kernels here read each bf16 element once and emit both orientations, with the E8M0 scales
+The kernels here read each element once and emit both orientations, with the E8M0 scales
 already in the 128x4 swizzled layout cuBLAS expects (no separate swizzle pass). The producers
-of a linear's input can be fused into the same pass, which removes a full bf16 round trip:
+of a linear's input are fused into the same pass, which removes a full bf16 round trip:
 
 * ``mxfp8_quantize``: plain cast.
 * ``swiglu_mxfp8_forward``: ``silu(gate) * up`` computed in fp32 and quantized directly, so the
   down projection input is never written in bf16.
-* ``swiglu_mxfp8_backward``: SwiGLU backward that emits ``d_gate`` and ``d_up`` already quantized
-  for the gate/up dgrad and wgrad GEMMs.
+* ``swiglu_mxfp8_backward``: SwiGLU backward that emits ``[d_gate | d_up]`` already quantized
+  for one fused gate/up dgrad GEMM and one fused wgrad GEMM.
+
+Operands can be written into a slice of a larger quantized buffer (``_Dest``), so the gate and up
+projections run as a single GEMM over stacked weights without ever concatenating them in bf16.
 
 Scales follow the OCP / cuBLAS / Transformer Engine recipe: ``scale = 2^ceil(log2(amax / 448))``
 (E8M0 round-up, ``ScalingAlgorithm.MXFP_E8M0_RU`` in PyTorch), so no value saturates.
@@ -27,8 +30,6 @@ Scales follow the OCP / cuBLAS / Transformer Engine recipe: ``scale = 2^ceil(log
 import torch
 import triton
 import triton.language as tl
-
-from liger_kernel.ops.utils import ensure_contiguous
 
 MX_BLOCK = 32
 E4M3_MAX = 448.0
@@ -102,27 +103,38 @@ def _swizzle_offset(row, kblk, n_col_groups):
 @triton.jit
 def _quantize_tile_store(
     x,
-    offs_m,
-    offs_k,
+    pid_m,
+    pid_k,
     M,
     M_pad,
     K,
     q_ptr,
+    ld_q,
     s_ptr,
+    s_row0,
+    s_kb0,
+    s_groups,
     qt_ptr,
+    ld_qt,
     st_ptr,
+    st_row0,
+    st_kb0,
+    st_groups,
     ROWWISE: tl.constexpr,
     COLWISE: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_K: tl.constexpr,
 ):
-    """Quantize an fp32 ``[BLOCK_M, BLOCK_K]`` tile both ways and store it.
+    """Quantize an fp32 ``[BLOCK_M, BLOCK_K]`` tile of an ``[M, K]`` operand both ways and store it.
 
-    Row-wise output: ``q[M, K]`` row-major, scales swizzled over (M, K / 32).
-    Column-wise output: ``qt[K, M_pad]`` row-major (the transpose), scales swizzled over
-    (K, M_pad / 32). Rows past ``M`` must already be zero in ``x``; they pad the column-wise
-    output up to ``M_pad``.
+    Row-wise: ``q[m, k]`` at ``q_ptr + m * ld_q + k``; scale of (m, k // 32) at swizzled
+    position (s_row0 + m, s_kb0 + k // 32) of a buffer with ``s_groups`` 4-wide scale columns.
+    Column-wise: ``qt[k, m]`` at ``qt_ptr + k * ld_qt + m`` for m < M_pad; scale of (k, m // 32)
+    at swizzled position (st_row0 + k, st_kb0 + m // 32). Rows past ``M`` must already be zero in
+    ``x``; they pad the column-wise output up to ``M_pad``.
     """
+    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    offs_k = pid_k * BLOCK_K + tl.arange(0, BLOCK_K)
     if ROWWISE:
         xr = tl.reshape(x, (BLOCK_M, BLOCK_K // 32, 32))
         amax = _nan_aware_amax(xr, 2)
@@ -131,13 +143,10 @@ def _quantize_tile_store(
         q = tl.clamp(q, -448.0, 448.0, propagate_nan=tl.PropagateNan.ALL)
         q = tl.reshape(q, (BLOCK_M, BLOCK_K))
         mask = (offs_m[:, None] < M) & (offs_k[None, :] < K)
-        tl.store(q_ptr + offs_m[:, None] * K + offs_k[None, :], q.to(q_ptr.dtype.element_ty), mask=mask)
+        tl.store(q_ptr + offs_m[:, None] * ld_q + offs_k[None, :], q.to(q_ptr.dtype.element_ty), mask=mask)
 
-        kblk = offs_k // 32
-        kblk = tl.reshape(kblk, (BLOCK_K // 32, 32))
-        kblk = tl.max(kblk, axis=1)
-        n_groups = (K // 32 + 3) // 4
-        s_off = _swizzle_offset(offs_m[:, None], kblk[None, :], n_groups)
+        kblk = pid_k * (BLOCK_K // 32) + tl.arange(0, BLOCK_K // 32)
+        s_off = _swizzle_offset(s_row0 + offs_m[:, None], s_kb0 + kblk[None, :], s_groups)
         s_mask = (offs_m[:, None] < M) & (kblk[None, :] < K // 32)
         tl.store(s_ptr + s_off, e.to(tl.uint8), mask=s_mask)
 
@@ -150,12 +159,10 @@ def _quantize_tile_store(
         q = tl.reshape(q, (BLOCK_M, BLOCK_K))
         qt = tl.trans(q)
         mask = (offs_k[:, None] < K) & (offs_m[None, :] < M_pad)
-        tl.store(qt_ptr + offs_k[:, None] * M_pad + offs_m[None, :], qt.to(qt_ptr.dtype.element_ty), mask=mask)
+        tl.store(qt_ptr + offs_k[:, None] * ld_qt + offs_m[None, :], qt.to(qt_ptr.dtype.element_ty), mask=mask)
 
-        mblk = tl.reshape(offs_m // 32, (BLOCK_M // 32, 32))
-        mblk = tl.max(mblk, axis=1)
-        n_groups = (M_pad // 32 + 3) // 4
-        s_off = _swizzle_offset(offs_k[None, :], mblk[:, None], n_groups)
+        mblk = pid_m * (BLOCK_M // 32) + tl.arange(0, BLOCK_M // 32)
+        s_off = _swizzle_offset(st_row0 + offs_k[None, :], st_kb0 + mblk[:, None], st_groups)
         s_mask = (offs_k[None, :] < K) & (mblk[:, None] < M_pad // 32)
         tl.store(st_ptr + s_off, e.to(tl.uint8), mask=s_mask)
 
@@ -164,10 +171,19 @@ def _quantize_tile_store(
 def _mxfp8_quantize_kernel(
     x_ptr,
     u_ptr,
+    ld_x,
     q_ptr,
+    ld_q,
     s_ptr,
+    s_row0,
+    s_kb0,
+    s_groups,
     qt_ptr,
+    ld_qt,
     st_ptr,
+    st_row0,
+    st_kb0,
+    st_groups,
     M,
     M_pad,
     K,
@@ -182,7 +198,7 @@ def _mxfp8_quantize_kernel(
     offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
     offs_k = pid_k * BLOCK_K + tl.arange(0, BLOCK_K)
     mask = (offs_m[:, None] < M) & (offs_k[None, :] < K)
-    offs = offs_m[:, None] * K + offs_k[None, :]
+    offs = offs_m[:, None] * ld_x + offs_k[None, :]
 
     x = tl.load(x_ptr + offs, mask=mask, other=0.0).to(tl.float32)
     if PROLOGUE == 1:
@@ -191,7 +207,28 @@ def _mxfp8_quantize_kernel(
         x = x * tl.sigmoid(x) * u
 
     _quantize_tile_store(
-        x, offs_m, offs_k, M, M_pad, K, q_ptr, s_ptr, qt_ptr, st_ptr, ROWWISE, COLWISE, BLOCK_M, BLOCK_K
+        x,
+        pid_m,
+        pid_k,
+        M,
+        M_pad,
+        K,
+        q_ptr,
+        ld_q,
+        s_ptr,
+        s_row0,
+        s_kb0,
+        s_groups,
+        qt_ptr,
+        ld_qt,
+        st_ptr,
+        st_row0,
+        st_kb0,
+        st_groups,
+        ROWWISE,
+        COLWISE,
+        BLOCK_M,
+        BLOCK_K,
     )
 
 
@@ -200,14 +237,15 @@ def _swiglu_mxfp8_backward_kernel(
     dh_ptr,
     g_ptr,
     u_ptr,
-    dgq_ptr,
-    dgs_ptr,
-    dgqt_ptr,
-    dgst_ptr,
-    duq_ptr,
-    dus_ptr,
-    duqt_ptr,
-    dust_ptr,
+    ld_in,
+    q_ptr,
+    ld_q,
+    s_ptr,
+    s_groups,
+    qt_ptr,
+    ld_qt,
+    st_ptr,
+    st_groups,
     M,
     M_pad,
     K,
@@ -216,14 +254,15 @@ def _swiglu_mxfp8_backward_kernel(
     BLOCK_M: tl.constexpr,
     BLOCK_K: tl.constexpr,
 ):
+    """Writes ``[d_gate | d_up]`` as one ``[M, 2K]`` MXFP8 operand (both orientations)."""
     pid_m = tl.program_id(0).to(tl.int64)
     pid_k = tl.program_id(1).to(tl.int64)
     offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
     offs_k = pid_k * BLOCK_K + tl.arange(0, BLOCK_K)
     mask = (offs_m[:, None] < M) & (offs_k[None, :] < K)
-    offs = offs_m[:, None] * K + offs_k[None, :]
 
-    dh = tl.load(dh_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+    dh = tl.load(dh_ptr + offs_m[:, None] * K + offs_k[None, :], mask=mask, other=0.0).to(tl.float32)
+    offs = offs_m[:, None] * ld_in + offs_k[None, :]
     g = tl.load(g_ptr + offs, mask=mask, other=0.0).to(tl.float32)
     u = tl.load(u_ptr + offs, mask=mask, other=0.0).to(tl.float32)
     sig = tl.sigmoid(g)
@@ -231,11 +270,55 @@ def _swiglu_mxfp8_backward_kernel(
     du = dh * silu
     dg = dh * u * (silu * (1.0 - sig) + sig)
 
+    # d_gate fills columns [0, K) of the row-wise operand / rows [0, K) of the column-wise one.
     _quantize_tile_store(
-        dg, offs_m, offs_k, M, M_pad, K, dgq_ptr, dgs_ptr, dgqt_ptr, dgst_ptr, ROWWISE, COLWISE, BLOCK_M, BLOCK_K
+        dg,
+        pid_m,
+        pid_k,
+        M,
+        M_pad,
+        K,
+        q_ptr,
+        ld_q,
+        s_ptr,
+        0,
+        0,
+        s_groups,
+        qt_ptr,
+        ld_qt,
+        st_ptr,
+        0,
+        0,
+        st_groups,
+        ROWWISE,
+        COLWISE,
+        BLOCK_M,
+        BLOCK_K,
     )
+    # d_up fills columns [K, 2K) / rows [K, 2K).
     _quantize_tile_store(
-        du, offs_m, offs_k, M, M_pad, K, duq_ptr, dus_ptr, duqt_ptr, dust_ptr, ROWWISE, COLWISE, BLOCK_M, BLOCK_K
+        du,
+        pid_m,
+        pid_k,
+        M,
+        M_pad,
+        K,
+        q_ptr + K,
+        ld_q,
+        s_ptr,
+        0,
+        K // 32,
+        s_groups,
+        qt_ptr + K * ld_qt,
+        ld_qt,
+        st_ptr,
+        K,
+        0,
+        st_groups,
+        ROWWISE,
+        COLWISE,
+        BLOCK_M,
+        BLOCK_K,
     )
 
 
@@ -245,7 +328,7 @@ def _swiglu_mxfp8_backward_kernel(
 
 
 class MXFP8Operand:
-    """A 2D tensor quantized to MXFP8 in one or both GEMM orientations.
+    """A 2D ``[M, K]`` tensor quantized to MXFP8 in one or both GEMM orientations.
 
     ``data`` is ``[M, K]`` E4M3 row-major with swizzled scales ``scale`` (blocked along K).
     ``data_t`` is ``[K, M_pad]`` E4M3 row-major (the transpose, M zero-padded to a multiple of 32)
@@ -262,123 +345,147 @@ class MXFP8Operand:
         self.shape = shape
 
 
-def _alloc_operand(M, K, device, rowwise, colwise):
+def _empty_operand(M, K, device, rowwise, colwise):
     M_pad = _round_up(M, MX_BLOCK)
     fp8 = torch.float8_e4m3fn
+    q = s = qt = st = None
     if rowwise:
         q = torch.empty((M, K), dtype=fp8, device=device)
         s = torch.zeros(swizzled_scale_numel(M, K), dtype=torch.uint8, device=device)
-    else:
-        q = s = None
     if colwise:
         qt = torch.empty((K, M_pad), dtype=fp8, device=device)
         st = torch.zeros(swizzled_scale_numel(K, M_pad), dtype=torch.uint8, device=device)
-    else:
-        qt = st = None
-    return MXFP8Operand(q, s, qt, st, (M, K)), M_pad
+    return MXFP8Operand(q, s, qt, st, (M, K))
 
 
-def _check_2d(x):
-    if x.dim() != 2:
-        raise ValueError(f"expected a 2D tensor, got shape {tuple(x.shape)}")
-    if x.shape[1] % MX_BLOCK != 0:
-        raise ValueError(f"MXFP8 needs the inner dim to be a multiple of {MX_BLOCK}, got {x.shape[1]}")
+def _check_inner(K):
+    if K % MX_BLOCK != 0:
+        raise ValueError(f"MXFP8 needs the inner dim to be a multiple of {MX_BLOCK}, got {K}")
 
 
 def _grid(M, K):
     return (triton.cdiv(M, _BLOCK_M), triton.cdiv(K, _BLOCK_K))
 
 
-def _dummy(op):
-    return op if op is not None else torch.empty(1, dtype=torch.uint8)
-
-
-@ensure_contiguous
-def mxfp8_quantize(x: torch.Tensor, rowwise: bool = True, colwise: bool = True) -> MXFP8Operand:
-    """Quantize a 2D ``[M, K]`` tensor to MXFP8, row-wise and/or column-wise, in one pass."""
-    _check_2d(x)
-    M, K = x.shape
-    out, M_pad = _alloc_operand(M, K, x.device, rowwise, colwise)
-    if M == 0:
-        return out
+def _launch_quantize(x, u, ld_x, M, K, out, row0, rowwise, colwise, prologue):
+    """Quantize ``[M, K]`` rows ``row0 .. row0 + M`` of the stacked operand ``out``."""
+    full_M, full_K = out.shape
+    M_pad = _round_up(M, MX_BLOCK)
     dummy = x
+    if rowwise:
+        q, ld_q, s = out.data[row0:], full_K, out.scale
+        s_groups = _cdiv(full_K // MX_BLOCK, 4)
+    else:
+        q, ld_q, s, s_groups = dummy, 0, dummy, 0
+    if colwise:
+        ld_qt = out.data_t.shape[1]
+        qt, st = out.data_t[:, row0:], out.scale_t
+        st_groups = _cdiv(ld_qt // MX_BLOCK, 4)
+    else:
+        qt, ld_qt, st, st_groups = dummy, 0, dummy, 0
     _mxfp8_quantize_kernel[_grid(M, K)](
         x,
-        dummy,
-        out.data if rowwise else dummy,
-        out.scale if rowwise else dummy,
-        out.data_t if colwise else dummy,
-        out.scale_t if colwise else dummy,
+        u if u is not None else dummy,
+        ld_x,
+        q,
+        ld_q,
+        s,
+        row0,
+        0,
+        s_groups,
+        qt,
+        ld_qt,
+        st,
+        0,
+        row0 // MX_BLOCK,
+        st_groups,
         M,
         M_pad,
         K,
-        PROLOGUE=_PROLOGUE_NONE,
+        PROLOGUE=prologue,
         ROWWISE=rowwise,
         COLWISE=colwise,
         BLOCK_M=_BLOCK_M,
         BLOCK_K=_BLOCK_K,
         num_warps=4,
     )
+
+
+def mxfp8_quantize(x: torch.Tensor, rowwise: bool = True, colwise: bool = True) -> MXFP8Operand:
+    """Quantize a 2D ``[M, K]`` tensor to MXFP8, row-wise and/or column-wise, in one pass."""
+    if x.dim() != 2:
+        raise ValueError(f"expected a 2D tensor, got shape {tuple(x.shape)}")
+    if x.stride(1) != 1:
+        x = x.contiguous()
+    M, K = x.shape
+    _check_inner(K)
+    out = _empty_operand(M, K, x.device, rowwise, colwise)
+    if M > 0:
+        _launch_quantize(x, None, x.stride(0), M, K, out, 0, rowwise, colwise, _PROLOGUE_NONE)
     return out
 
 
-@ensure_contiguous
+def mxfp8_quantize_stacked(tensors, rowwise: bool = True, colwise: bool = True) -> MXFP8Operand:
+    """MXFP8 operand of ``torch.cat(tensors, dim=0)`` without materializing the concatenation.
+
+    Every tensor but the last needs a row count that is a multiple of 32 so that the column-wise
+    blocks of different tensors never share a scale.
+    """
+    K = tensors[0].shape[1]
+    _check_inner(K)
+    rows = [t.shape[0] for t in tensors]
+    if any(r % MX_BLOCK for r in rows[:-1]):
+        raise ValueError(f"stacked operands need row counts that are multiples of {MX_BLOCK}, got {rows}")
+    out = _empty_operand(sum(rows), K, tensors[0].device, rowwise, colwise)
+    row0 = 0
+    for t in tensors:
+        t = t if t.stride(1) == 1 else t.contiguous()
+        if t.shape[0] > 0:
+            _launch_quantize(t, None, t.stride(0), t.shape[0], K, out, row0, rowwise, colwise, _PROLOGUE_NONE)
+        row0 += t.shape[0]
+    return out
+
+
 def swiglu_mxfp8_forward(gate: torch.Tensor, up: torch.Tensor, rowwise: bool = True, colwise: bool = True):
-    """``silu(gate) * up`` quantized to MXFP8 without materializing the bf16 product."""
-    _check_2d(gate)
-    if gate.shape != up.shape:
-        raise ValueError(f"gate and up shapes differ: {tuple(gate.shape)} vs {tuple(up.shape)}")
+    """``silu(gate) * up`` quantized to MXFP8 without materializing the bf16 product.
+
+    ``gate`` and ``up`` may be column slices of one ``[M, 2I]`` buffer (unit inner stride).
+    """
+    if gate.shape != up.shape or gate.stride() != up.stride() or gate.stride(1) != 1:
+        raise ValueError("gate and up must have the same shape and row stride with unit inner stride")
     M, K = gate.shape
-    out, M_pad = _alloc_operand(M, K, gate.device, rowwise, colwise)
+    _check_inner(K)
+    out = _empty_operand(M, K, gate.device, rowwise, colwise)
+    if M > 0:
+        _launch_quantize(gate, up, gate.stride(0), M, K, out, 0, rowwise, colwise, _PROLOGUE_SWIGLU)
+    return out
+
+
+def swiglu_mxfp8_backward(dh: torch.Tensor, gate: torch.Tensor, up: torch.Tensor, rowwise=True, colwise=True):
+    """SwiGLU backward that returns ``[d_gate | d_up]`` as one ``[M, 2I]`` MXFP8 operand."""
+    if gate.shape != up.shape or gate.stride() != up.stride() or gate.stride(1) != 1:
+        raise ValueError("gate and up must have the same shape and row stride with unit inner stride")
+    dh = dh.contiguous()
+    M, K = gate.shape
+    _check_inner(K)
+    out = _empty_operand(M, 2 * K, gate.device, rowwise, colwise)
     if M == 0:
         return out
-    dummy = gate
-    _mxfp8_quantize_kernel[_grid(M, K)](
-        gate,
-        up,
-        out.data if rowwise else dummy,
-        out.scale if rowwise else dummy,
-        out.data_t if colwise else dummy,
-        out.scale_t if colwise else dummy,
-        M,
-        M_pad,
-        K,
-        PROLOGUE=_PROLOGUE_SWIGLU,
-        ROWWISE=rowwise,
-        COLWISE=colwise,
-        BLOCK_M=_BLOCK_M,
-        BLOCK_K=_BLOCK_K,
-        num_warps=4,
-    )
-    return out
-
-
-@ensure_contiguous
-def swiglu_mxfp8_backward(dh: torch.Tensor, gate: torch.Tensor, up: torch.Tensor, rowwise=True, colwise=True):
-    """SwiGLU backward that returns ``(d_gate, d_up)`` already quantized to MXFP8."""
-    _check_2d(gate)
-    M, K = gate.shape
-    dg, M_pad = _alloc_operand(M, K, gate.device, rowwise, colwise)
-    du, _ = _alloc_operand(M, K, gate.device, rowwise, colwise)
-    if M == 0:
-        return dg, du
-    d = gate
-
-    def pick(t):
-        return t if t is not None else d
-
+    M_pad = _round_up(M, MX_BLOCK)
+    d = dh
     _swiglu_mxfp8_backward_kernel[_grid(M, K)](
         dh,
         gate,
         up,
-        pick(dg.data),
-        pick(dg.scale),
-        pick(dg.data_t),
-        pick(dg.scale_t),
-        pick(du.data),
-        pick(du.scale),
-        pick(du.data_t),
-        pick(du.scale_t),
+        gate.stride(0),
+        out.data if rowwise else d,
+        2 * K,
+        out.scale if rowwise else d,
+        _cdiv(2 * K // MX_BLOCK, 4),
+        out.data_t if colwise else d,
+        M_pad,
+        out.scale_t if colwise else d,
+        _cdiv(M_pad // MX_BLOCK, 4),
         M,
         M_pad,
         K,
@@ -388,14 +495,14 @@ def swiglu_mxfp8_backward(dh: torch.Tensor, gate: torch.Tensor, up: torch.Tensor
         BLOCK_K=_BLOCK_K,
         num_warps=4,
     )
-    return dg, du
+    return out
 
 
 def mxfp8_mm(a_data, a_scale, b_data, b_scale, out_dtype=torch.bfloat16):
     """``a @ b^T`` for MXFP8 operands that are both row-major with the contraction dim last.
 
     ``a_data`` is ``[M, K]``, ``b_data`` is ``[N, K]``; scales are the swizzled E8M0 buffers.
-    Runs on the cuBLAS block-scaled FP8 GEMM (sm_100+).
+    Runs on the cuBLAS block-scaled FP8 GEMM (sm_100+, including sm_120).
     """
     return torch._scaled_mm(
         a_data,
@@ -424,47 +531,42 @@ def mxfp8_supported(device=None) -> bool:
 class LigerMXFP8LinearFunction(torch.autograd.Function):
     """``y = x @ W^T (+ b)`` with all three GEMMs in MXFP8.
 
-    Saves the column-wise FP8 copy of ``x`` for wgrad instead of the bf16 activation, which halves
-    the activation memory held for this layer.
+    Saves only the column-wise FP8 copy of ``x`` (half the bytes of the bf16 activation). The
+    weight is re-quantized column-wise in backward rather than kept as an extra FP8 copy, so the
+    layer holds no more memory between forward and backward than a bf16 linear does.
     """
 
     @staticmethod
     def forward(ctx, x, weight, bias):
         out_shape = (*x.shape[:-1], weight.shape[0])
-        x2d = x.reshape(-1, x.shape[-1]).contiguous()
-        need_dx = ctx.needs_input_grad[0]
+        x2d = x.reshape(-1, x.shape[-1])
         need_dw = ctx.needs_input_grad[1]
 
         xq = mxfp8_quantize(x2d, rowwise=True, colwise=need_dw)
-        wq = mxfp8_quantize(weight, rowwise=True, colwise=need_dx)
+        wq = mxfp8_quantize(weight, rowwise=True, colwise=False)
         y = mxfp8_mm(xq.data, xq.scale, wq.data, wq.scale, out_dtype=x.dtype)
         if bias is not None:
             y = y + bias.to(y.dtype)
 
-        ctx.save_for_backward(
-            xq.data_t if need_dw else None,
-            xq.scale_t if need_dw else None,
-            wq.data_t if need_dx else None,
-            wq.scale_t if need_dx else None,
-        )
+        ctx.save_for_backward(xq.data_t, xq.scale_t, weight)
         ctx.x_shape = x.shape
         ctx.x_dtype = x.dtype
-        ctx.w_dtype = weight.dtype
         ctx.has_bias = bias is not None
         return y.view(out_shape)
 
     @staticmethod
     def backward(ctx, dy):
-        xqt, xst, wqt, wst = ctx.saved_tensors
+        xqt, xst, weight = ctx.saved_tensors
         need_dx, need_dw, need_db = ctx.needs_input_grad
-        dy2d = dy.reshape(-1, dy.shape[-1]).contiguous()
+        dy2d = dy.reshape(-1, dy.shape[-1])
         dyq = mxfp8_quantize(dy2d, rowwise=need_dx, colwise=need_dw)
 
         dx = dw = db = None
         if need_dx:
-            dx = mxfp8_mm(dyq.data, dyq.scale, wqt, wst, out_dtype=ctx.x_dtype).view(ctx.x_shape)
+            wq = mxfp8_quantize(weight, rowwise=False, colwise=True)
+            dx = mxfp8_mm(dyq.data, dyq.scale, wq.data_t, wq.scale_t, out_dtype=ctx.x_dtype).view(ctx.x_shape)
         if need_dw:
-            dw = mxfp8_mm(dyq.data_t, dyq.scale_t, xqt, xst, out_dtype=ctx.w_dtype)
+            dw = mxfp8_mm(dyq.data_t, dyq.scale_t, xqt, xst, out_dtype=weight.dtype)
         if ctx.has_bias and need_db:
             db = dy2d.sum(0)
         return dx, dw, db
@@ -473,70 +575,64 @@ class LigerMXFP8LinearFunction(torch.autograd.Function):
 class LigerMXFP8SwiGLUMLPFunction(torch.autograd.Function):
     """LLaMA-style ``down(silu(gate(x)) * up(x))`` with every GEMM in MXFP8.
 
-    Fusions on top of the plain MXFP8 linear:
-      * ``x`` is quantized once and shared by the gate and up projections.
-      * SwiGLU forward writes the down-projection input straight to MXFP8 (both orientations).
-      * SwiGLU backward writes ``d_gate`` / ``d_up`` straight to MXFP8 (both orientations).
+    On top of the plain MXFP8 linear:
+      * gate and up run as one GEMM against the stacked ``[W_gate; W_up]`` operand, quantized
+        straight into one buffer (no bf16 concatenation);
+      * SwiGLU forward writes the down-projection input straight to MXFP8 (both orientations);
+      * SwiGLU backward writes ``[d_gate | d_up]`` straight to MXFP8, so the gate/up dgrad is one
+        GEMM (contraction over 2I) and the gate/up wgrad is one GEMM;
+      * weights are re-quantized column-wise in backward instead of being held as FP8 copies.
     """
 
     @staticmethod
     def forward(ctx, x, w_gate, w_up, w_down):
         hidden = x.shape[-1]
-        out_shape = x.shape
-        x2d = x.reshape(-1, hidden).contiguous()
-        need_dx = ctx.needs_input_grad[0]
+        inter = w_gate.shape[0]
+        x2d = x.reshape(-1, hidden)
         need_dw = any(ctx.needs_input_grad[1:])
 
         xq = mxfp8_quantize(x2d, rowwise=True, colwise=need_dw)
-        wgq = mxfp8_quantize(w_gate, rowwise=True, colwise=True)
-        wuq = mxfp8_quantize(w_up, rowwise=True, colwise=True)
-        wdq = mxfp8_quantize(w_down, rowwise=True, colwise=True)
-
-        gate = mxfp8_mm(xq.data, xq.scale, wgq.data, wgq.scale, out_dtype=x.dtype)
-        up = mxfp8_mm(xq.data, xq.scale, wuq.data, wuq.scale, out_dtype=x.dtype)
+        wguq = mxfp8_quantize_stacked([w_gate, w_up], rowwise=True, colwise=False)
+        gate_up = mxfp8_mm(xq.data, xq.scale, wguq.data, wguq.scale, out_dtype=x.dtype)  # [M, 2I]
+        del wguq
+        gate, up = gate_up[:, :inter], gate_up[:, inter:]
         hq = swiglu_mxfp8_forward(gate, up, rowwise=True, colwise=need_dw)
+        wdq = mxfp8_quantize(w_down, rowwise=True, colwise=False)
         y = mxfp8_mm(hq.data, hq.scale, wdq.data, wdq.scale, out_dtype=x.dtype)
 
-        ctx.save_for_backward(
-            xq.data_t,
-            xq.scale_t,
-            gate,
-            up,
-            hq.data_t,
-            hq.scale_t,
-            wgq.data_t,
-            wgq.scale_t,
-            wuq.data_t,
-            wuq.scale_t,
-            wdq.data_t,
-            wdq.scale_t,
-        )
-        ctx.need_dx = need_dx
+        ctx.save_for_backward(xq.data_t, xq.scale_t, gate_up, hq.data_t, hq.scale_t, w_gate, w_up, w_down)
+        ctx.need_dx = ctx.needs_input_grad[0]
         ctx.dtype = x.dtype
-        ctx.w_dtype = w_gate.dtype
-        return y.view(out_shape)
+        return y.view(x.shape)
 
     @staticmethod
     def backward(ctx, dy):
-        (xqt, xst, gate, up, hqt, hst, wgqt, wgst, wuqt, wust, wdqt, wdst) = ctx.saved_tensors
+        (xqt, xst, gate_up, hqt, hst, w_gate, w_up, w_down) = ctx.saved_tensors
         dtype = ctx.dtype
-        dy2d = dy.reshape(-1, dy.shape[-1]).contiguous()
+        inter = w_gate.shape[0]
+        dy2d = dy.reshape(-1, dy.shape[-1])
         _, need_dwg, need_dwu, need_dwd = ctx.needs_input_grad
+        need_dwgu = need_dwg or need_dwu
 
         dyq = mxfp8_quantize(dy2d, rowwise=True, colwise=need_dwd)
-        dh = mxfp8_mm(dyq.data, dyq.scale, wdqt, wdst, out_dtype=dtype)
-        dw_down = mxfp8_mm(dyq.data_t, dyq.scale_t, hqt, hst, out_dtype=ctx.w_dtype) if need_dwd else None
+        wdq = mxfp8_quantize(w_down, rowwise=False, colwise=True)
+        dh = mxfp8_mm(dyq.data, dyq.scale, wdq.data_t, wdq.scale_t, out_dtype=dtype)
+        del wdq
+        dw_down = mxfp8_mm(dyq.data_t, dyq.scale_t, hqt, hst, out_dtype=w_down.dtype) if need_dwd else None
+        del dyq
 
-        need_w = need_dwg or need_dwu
-        dg, du = swiglu_mxfp8_backward(dh, gate, up, rowwise=ctx.need_dx, colwise=need_w)
+        gate, up = gate_up[:, :inter], gate_up[:, inter:]
+        dgu = swiglu_mxfp8_backward(dh, gate, up, rowwise=ctx.need_dx, colwise=need_dwgu)
+        del dh
 
-        dx = None
+        dx = dw_gate = dw_up = None
         if ctx.need_dx:
-            dx = mxfp8_mm(dg.data, dg.scale, wgqt, wgst, out_dtype=torch.float32)
-            dx += mxfp8_mm(du.data, du.scale, wuqt, wust, out_dtype=torch.float32)
-            dx = dx.to(dtype).view(dy.shape)
-        dw_gate = mxfp8_mm(dg.data_t, dg.scale_t, xqt, xst, out_dtype=ctx.w_dtype) if need_dwg else None
-        dw_up = mxfp8_mm(du.data_t, du.scale_t, xqt, xst, out_dtype=ctx.w_dtype) if need_dwu else None
+            wguq = mxfp8_quantize_stacked([w_gate, w_up], rowwise=False, colwise=True)
+            dx = mxfp8_mm(dgu.data, dgu.scale, wguq.data_t, wguq.scale_t, out_dtype=dtype).view(dy.shape)
+            del wguq
+        if need_dwgu:
+            dw_gu = mxfp8_mm(dgu.data_t, dgu.scale_t, xqt, xst, out_dtype=w_gate.dtype)
+            dw_gate, dw_up = dw_gu[:inter], dw_gu[inter:]
         return dx, dw_gate, dw_up, dw_down
 
 
