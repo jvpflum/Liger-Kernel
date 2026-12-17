@@ -157,10 +157,26 @@ def _token_aggregation(Y, topk_weights_flat, s_reverse_scatter_idx, T, K, H):
 # ---------------------------------------------------------------------------
 
 
+# Gated activations supported by the fused up-projection epilogue.
+# Values are the ACTIVATION constexpr the kernels specialize on.
+_MOE_ACTIVATIONS = {"silu": 0, "gelu_tanh": 1}
+
+
+def _moe_activation_id(activation: str) -> int:
+    try:
+        return _MOE_ACTIVATIONS[activation]
+    except KeyError:
+        raise ValueError(
+            f"Unsupported fused MoE activation {activation!r}; expected one of {sorted(_MOE_ACTIVATIONS)}."
+        ) from None
+
+
 class LigerFusedMoEFunction(torch.autograd.Function):
     """Fused grouped GEMM MoE forward + memory-efficient backward.
 
-    Forward: routing metadata → fused gather+GEMM+SwiGLU → down-proj → token aggregation
+    Forward: routing metadata → fused gather+GEMM+gated activation → down-proj → token aggregation
+    The gate activation is SiLU (SwiGLU) by default, or the tanh-approximated GELU
+    (GeGLU, Gemma 4 MoE) with ``activation="gelu_tanh"``.
     Backward: avoids caching Y (TK×H) by recomputing dA' = dO@W2^T in backward
 
     Troubleshooting:
@@ -173,7 +189,7 @@ class LigerFusedMoEFunction(torch.autograd.Function):
 
     @staticmethod
     @ensure_contiguous
-    def forward(ctx, x, gate_up_proj, down_proj, top_k_index, top_k_weights):
+    def forward(ctx, x, gate_up_proj, down_proj, top_k_index, top_k_weights, activation="silu"):
         """
         Args:
             x:             (T, H)      input tokens
@@ -181,6 +197,7 @@ class LigerFusedMoEFunction(torch.autograd.Function):
             down_proj:     (E, H, intermediate_dim)   down projection weights
             top_k_index:   (T, K) int32 — pre-computed routing indices
             top_k_weights: (T, K) float — pre-computed routing scores
+            activation:    "silu" (SwiGLU, default) or "gelu_tanh" (GeGLU)
         Returns:
             output: (T, H)
         """
@@ -189,6 +206,7 @@ class LigerFusedMoEFunction(torch.autograd.Function):
         H = x.shape[1]
         intermediate_dim = gate_up_proj.shape[1] // 2
         TK = T * K
+        act_id = _moe_activation_id(activation)
 
         with torch.no_grad():
             (
@@ -227,6 +245,7 @@ class LigerFusedMoEFunction(torch.autograd.Function):
                 stride_pre_N=pre_act.stride(1),
                 stride_post_TK=post_act.stride(0),
                 stride_post_N=post_act.stride(1),
+                ACTIVATION=act_id,
                 BLOCK_M=BLOCK_M_TOKEN,
             )
 
@@ -275,6 +294,7 @@ class LigerFusedMoEFunction(torch.autograd.Function):
         ctx.intermediate_dim = intermediate_dim
         ctx.TK = TK
         ctx.num_m_tiles = num_m_tiles
+        ctx.act_id = act_id
         ctx.mark_non_differentiable(top_k_index)
         ctx.set_materialize_grads(False)
 
@@ -284,7 +304,7 @@ class LigerFusedMoEFunction(torch.autograd.Function):
     @ensure_contiguous
     def backward(ctx, dO):
         if dO is None:
-            return None, None, None, None, None
+            return None, None, None, None, None, None
 
         (
             x,
@@ -308,7 +328,7 @@ class LigerFusedMoEFunction(torch.autograd.Function):
         TK = ctx.TK
         num_m_tiles = ctx.num_m_tiles
 
-        # dA' = dO @ W2^T, SwiGLU backward, write d_pre_act and dS
+        # dA' = dO @ W2^T, gated-activation backward, write d_pre_act and dS
         d_pre_act = torch.empty(TK, 2 * intermediate_dim, dtype=dO.dtype, device=dO.device)
         weighted_act = torch.empty(TK, intermediate_dim, dtype=dO.dtype, device=dO.device)
         dS = torch.zeros(TK, dtype=dO.dtype, device=dO.device)  # zeros: atomic_add in kernel accumulates across N-tiles
@@ -340,6 +360,7 @@ class LigerFusedMoEFunction(torch.autograd.Function):
                 stride_d_pre_N=d_pre_act.stride(1),
                 stride_wact_TK=weighted_act.stride(0),
                 stride_wact_I=weighted_act.stride(1),
+                ACTIVATION=ctx.act_id,
                 BLOCK_M=BLOCK_M_TOKEN,
             )
 
@@ -431,4 +452,4 @@ class LigerFusedMoEFunction(torch.autograd.Function):
             stride_dW1_H=dgate_up_proj.stride(2),
         )
 
-        return dx, dgate_up_proj, ddown_proj, None, dS.view(T, K)
+        return dx, dgate_up_proj, ddown_proj, None, dS.view(T, K), None

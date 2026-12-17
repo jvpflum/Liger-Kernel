@@ -29,7 +29,7 @@ else:
 # ---------------------------------------------------------------------------
 
 
-def _reference_moe_forward(x, gate_up_proj, down_proj, top_k_index, top_k_weights):
+def _reference_moe_forward(x, gate_up_proj, down_proj, top_k_index, top_k_weights, activation="silu"):
     """Reference: Python loop over active experts (original LigerExperts logic)."""
     T, H = x.shape
     E = gate_up_proj.shape[0]
@@ -46,7 +46,10 @@ def _reference_moe_forward(x, gate_up_proj, down_proj, top_k_index, top_k_weight
         top_k_pos, token_idx = torch.where(expert_mask[eidx])
         curr = x[token_idx]
         gate, up = nn.functional.linear(curr, gate_up_proj[eidx]).chunk(2, dim=-1)
-        curr = nn.functional.silu(gate) * up
+        if activation == "gelu_tanh":
+            curr = nn.functional.gelu(gate, approximate="tanh") * up
+        else:
+            curr = nn.functional.silu(gate) * up
         curr = nn.functional.linear(curr, down_proj[eidx])
         curr = curr * top_k_weights[token_idx, top_k_pos, None]
         final.index_add_(0, token_idx, curr.to(final.dtype))
@@ -134,11 +137,21 @@ def test_routing_metadata_invariants(T, E, K):
         (torch.bfloat16, 1e-1, 1e-2),
     ],
 )
-def test_correctness(T, E, H, intermediate_dim, K, dtype, atol, rtol):
+@pytest.mark.parametrize(
+    "activation",
+    [
+        "silu",
+        pytest.param(
+            "gelu_tanh",
+            marks=pytest.mark.skipif(device == "npu", reason="Ascend fused MoE implements SiLU only"),
+        ),
+    ],
+)
+def test_correctness(T, E, H, intermediate_dim, K, dtype, atol, rtol, activation):
     x, gate_up_proj, down_proj, top_k_index, top_k_weights = _make_inputs(T, E, H, intermediate_dim, K, dtype, device)
 
-    ref = _reference_moe_forward(x, gate_up_proj, down_proj, top_k_index, top_k_weights)
-    out = LigerFusedMoEFunction.apply(x, gate_up_proj, down_proj, top_k_index, top_k_weights)
+    ref = _reference_moe_forward(x, gate_up_proj, down_proj, top_k_index, top_k_weights, activation)
+    out = LigerFusedMoEFunction.apply(x, gate_up_proj, down_proj, top_k_index, top_k_weights, activation)
 
     assert out.shape == ref.shape, f"Shape mismatch: {out.shape} vs {ref.shape}"
     torch.testing.assert_close(out, ref, atol=atol, rtol=rtol)
@@ -153,9 +166,9 @@ def test_correctness(T, E, H, intermediate_dim, K, dtype, atol, rtol):
         dn2 = down_proj.clone().requires_grad_(True)
         wts2 = top_k_weights.clone().requires_grad_(True)
 
-        out_ref = _reference_moe_forward(x1, gup1, dn1, top_k_index, wts1)
+        out_ref = _reference_moe_forward(x1, gup1, dn1, top_k_index, wts1, activation)
         out_ref.sum().backward()
-        out_fused = LigerFusedMoEFunction.apply(x2, gup2, dn2, top_k_index, wts2)
+        out_fused = LigerFusedMoEFunction.apply(x2, gup2, dn2, top_k_index, wts2, activation)
         out_fused.sum().backward()
 
         b_atol, b_rtol = 3e-3, 1e-2
@@ -163,6 +176,12 @@ def test_correctness(T, E, H, intermediate_dim, K, dtype, atol, rtol):
         torch.testing.assert_close(dn2.grad, dn1.grad, atol=b_atol, rtol=b_rtol)
         torch.testing.assert_close(x2.grad, x1.grad, atol=b_atol, rtol=b_rtol)
         torch.testing.assert_close(gup2.grad, gup1.grad, atol=b_atol, rtol=b_rtol)
+
+
+def test_unsupported_activation_raises():
+    x, gate_up_proj, down_proj, top_k_index, top_k_weights = _make_inputs(8, 4, 32, 16, 2, torch.float32, device)
+    with pytest.raises((ValueError, NotImplementedError)):
+        LigerFusedMoEFunction.apply(x, gate_up_proj, down_proj, top_k_index, top_k_weights, "relu")
 
 
 # ---------------------------------------------------------------------------

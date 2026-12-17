@@ -1398,6 +1398,8 @@ def apply_liger_kernel_to_gemma4_text(
     (hidden_size_per_layer_input=0), MoE (enable_moe_block=false), KV sharing
     (num_kv_shared_layers=0), and double-wide MLP (use_double_wide_mlp=false),
     so every decoder layer is a plain (norm, attn, norm, mlp, norm) stack.
+    MoE checkpoints (26B-A4B, enable_moe_block=true) add a router and routed
+    experts next to the dense MLP; the experts run on the fused MoE kernel.
 
     Known limitation: rope kernel swap is a no-op on Gemma 4 — HF's
     apply_rotary_pos_emb takes a single tensor at a time, which is incompatible
@@ -1412,7 +1414,9 @@ def apply_liger_kernel_to_gemma4_text(
         fused_linear_cross_entropy (bool): Fused linear CE for memory efficiency. Default True.
             Mutually exclusive with `cross_entropy`.
         rms_norm (bool): Whether to apply Liger's RMSNorm. Default True.
-        geglu (bool): Whether to apply Liger's GeGLU MLP. Default True.
+        geglu (bool): Whether to apply Liger's GeGLU MLP and, on MoE checkpoints
+            (``enable_moe_block=True``, e.g. 26B-A4B), the fused grouped-GEMM GeGLU
+            experts kernel to ``Gemma4TextExperts``. Default True.
         model (PreTrainedModel): An already-instantiated model to patch in-place.
     """
     assert not (cross_entropy and fused_linear_cross_entropy), (
@@ -1478,6 +1482,9 @@ def apply_liger_kernel_to_gemma4_text(
         # subclass accepts and discards layer_idx so the class-level swap
         # doesn't crash model construction.
         modeling_gemma4.Gemma4TextMLP = LigerGEGLUMLPForGemma4
+        # MoE layers: experts use the same 3D [E, 2I, H] / [E, H, I] layout as the
+        # other v5 MoE models, with a gelu_pytorch_tanh gate (GeGLU).
+        modeling_gemma4.Gemma4TextExperts = LigerExperts
 
     # Handle loss function
     if cross_entropy:
@@ -1512,9 +1519,13 @@ def apply_liger_kernel_to_gemma4_text(
 
             for decoder_layer in base_model.layers:
                 decoder_layer: Gemma4TextDecoderLayer
-                # Defensive: skip MLP rebind if a future variant flips MoE on.
-                if geglu and not getattr(decoder_layer, "enable_moe_block", False):
+                # MoE layers keep a dense MLP next to the routed experts.
+                is_moe_layer = getattr(decoder_layer, "enable_moe_block", False)
+                if geglu:
                     _patch_geglu_module(decoder_layer.mlp)
+                    if is_moe_layer:
+                        _patch_swiglu_module(decoder_layer.experts, LigerExperts)
+                        decoder_layer.experts.liger_moe_activation = "gelu_tanh"
                 if rms_norm:
                     _maybe_patch_scaled_norm(decoder_layer.input_layernorm)
                     _maybe_patch_scaled_norm(decoder_layer.post_attention_layernorm)
@@ -1527,6 +1538,10 @@ def apply_liger_kernel_to_gemma4_text(
                     _maybe_patch_scaled_norm(getattr(decoder_layer.self_attn, "q_norm", None))
                     _maybe_patch_scaled_norm(getattr(decoder_layer.self_attn, "k_norm", None))
                     _maybe_patch_scaled_norm(getattr(decoder_layer.self_attn, "v_norm", None))
+                    if is_moe_layer:
+                        _maybe_patch_scaled_norm(decoder_layer.post_feedforward_layernorm_1)
+                        _maybe_patch_scaled_norm(decoder_layer.post_feedforward_layernorm_2)
+                        _maybe_patch_scaled_norm(decoder_layer.pre_feedforward_layernorm_2)
         else:
             raise TypeError("The model must be Gemma4ForCausalLM, Gemma4TextForCausalLM, or Gemma4TextModel.")
 
@@ -1562,8 +1577,6 @@ def apply_liger_kernel_to_gemma4(
     - PLE (Per-Layer Embeddings) kernels. PLE state passes through the inner
       forward unchanged; verified end-to-end on E4B-it without explicit
       handling.
-    - Gemma 4 MoE expert kernels (`Gemma4TextExperts`); guarded out via the
-      same `enable_moe_block` check used in the text path.
 
     Args:
         rope (bool): Currently a no-op (HF's apply_rotary_pos_emb signature is

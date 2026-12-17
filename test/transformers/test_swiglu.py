@@ -272,6 +272,75 @@ def test_correctness_mixtralexperts(bsz, seq_len, hidden_size, intermediate_size
     _assert_close(x1.grad, x2.grad, "x.grad")
 
 
+@pytest.mark.parametrize(
+    "num_tokens, hidden_size, moe_intermediate_size, num_experts, top_k",
+    [
+        (512, 256, 128, 8, 2),
+        # odd sizes: tail masking in H and I
+        (300, 123, 77, 6, 3),
+    ],
+)
+@pytest.mark.parametrize(
+    "dtype, atol, rtol",
+    [
+        (torch.float32, 2e-3, 2e-2),
+        pytest.param(
+            torch.bfloat16,
+            5e-2,
+            5e-2,
+            marks=pytest.mark.skipif(not supports_bfloat16(), reason="bfloat16 not supported on this GPU"),
+        ),
+    ],
+)
+@pytest.mark.skipif(device == "npu", reason="Ascend fused MoE implements SiLU only")
+def test_correctness_gemma4_experts(num_tokens, hidden_size, moe_intermediate_size, num_experts, top_k, dtype, atol, rtol):
+    """Gemma 4 MoE experts (gelu_pytorch_tanh gate) vs. LigerExperts' fused GeGLU path."""
+    gemma4 = pytest.importorskip("transformers.models.gemma4.modeling_gemma4")
+    from transformers.models.gemma4.configuration_gemma4 import Gemma4TextConfig
+
+    config = Gemma4TextConfig(
+        hidden_size=hidden_size,
+        moe_intermediate_size=moe_intermediate_size,
+        num_experts=num_experts,
+        top_k_experts=top_k,
+        enable_moe_block=True,
+        hidden_activation="gelu_pytorch_tanh",
+    )
+    config._experts_implementation = "eager"
+
+    torch.manual_seed(0)
+    GU = torch.randn(num_experts, 2 * moe_intermediate_size, hidden_size, device=device, dtype=dtype) * 0.05
+    D = torch.randn(num_experts, hidden_size, moe_intermediate_size, device=device, dtype=dtype) * 0.05
+    _input = torch.randn(num_tokens, hidden_size, device=device, dtype=dtype)
+    probs = torch.randn(num_tokens, num_experts, device=device, dtype=torch.float32).softmax(dim=-1)
+    top_k_weights, top_k_index = probs.topk(k=top_k, dim=-1)
+    top_k_weights = top_k_weights / top_k_weights.sum(dim=-1, keepdim=True)
+
+    ref_experts = gemma4.Gemma4TextExperts(config).to(device).to(dtype)
+    liger_experts = LigerExperts(config=config).to(device).to(dtype)
+    assert liger_experts.liger_moe_activation == "gelu_tanh"
+    for m in (ref_experts, liger_experts):
+        m.gate_up_proj.data = GU.clone()
+        m.down_proj.data = D.clone()
+
+    x1 = _input.clone().requires_grad_(True)
+    x2 = _input.clone().requires_grad_(True)
+    w1 = top_k_weights.clone().requires_grad_(True)
+    w2 = top_k_weights.clone().requires_grad_(True)
+
+    y1 = ref_experts(x1, top_k_index, w1)
+    y2 = liger_experts(x2, top_k_index, w2)
+    torch.testing.assert_close(y2, y1, atol=atol, rtol=rtol)
+
+    dy = torch.randn_like(y1)
+    y1.backward(dy)
+    y2.backward(dy)
+    torch.testing.assert_close(x2.grad, x1.grad, atol=atol, rtol=rtol)
+    torch.testing.assert_close(w2.grad, w1.grad, atol=atol * 10, rtol=rtol)
+    torch.testing.assert_close(liger_experts.gate_up_proj.grad, ref_experts.gate_up_proj.grad, atol=atol * 10, rtol=rtol)
+    torch.testing.assert_close(liger_experts.down_proj.grad, ref_experts.down_proj.grad, atol=atol * 10, rtol=rtol)
+
+
 def test_transformers_swiglu_preserves_legacy_function(monkeypatch):
     import liger_kernel.transformers.swiglu as swiglu_module
 

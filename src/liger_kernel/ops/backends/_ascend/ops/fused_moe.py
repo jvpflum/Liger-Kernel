@@ -175,7 +175,7 @@ class LigerFusedMoEFunction(torch.autograd.Function):
 
     @staticmethod
     @ensure_contiguous
-    def forward(ctx, x, gate_up_proj, down_proj, top_k_index, top_k_weights):
+    def forward(ctx, x, gate_up_proj, down_proj, top_k_index, top_k_weights, activation="silu"):
         """
         Args:
             x:             (T, H)      input tokens
@@ -183,9 +183,12 @@ class LigerFusedMoEFunction(torch.autograd.Function):
             down_proj:     (E, H, intermediate_dim)   down projection weights
             top_k_index:   (T, K) int32 — pre-computed routing indices
             top_k_weights: (T, K) float — pre-computed routing scores
+            activation:    only "silu" is implemented on this backend
         Returns:
             output: (T, H)
         """
+        if activation != "silu":
+            raise NotImplementedError(f"Ascend fused MoE supports activation='silu' only, got {activation!r}.")
         T, K = top_k_index.shape
         E = gate_up_proj.shape[0]
         H = x.shape[1]
@@ -295,7 +298,7 @@ class LigerFusedMoEFunction(torch.autograd.Function):
     @ensure_contiguous
     def backward(ctx, dO):
         if dO is None:
-            return None, None, None, None, None
+            return None, None, None, None, None, None
 
         (
             x,
@@ -437,4 +440,4 @@ class LigerFusedMoEFunction(torch.autograd.Function):
             BLOCK_K=ASCEND_DW_BLOCK_K,
         )
 
-        return dx, dgate_up_proj, ddown_proj, None, dS.view(T, K)
+        return dx, dgate_up_proj, ddown_proj, None, dS.view(T, K), None

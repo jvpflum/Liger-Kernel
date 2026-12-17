@@ -2574,6 +2574,57 @@ def test_apply_liger_kernel_to_instance_for_gemma4_text():
 
 
 @pytest.mark.skipif(not is_gemma4_available(), reason="gemma4 module not available")
+def test_apply_liger_kernel_to_instance_for_gemma4_text_moe():
+    # Ensure any monkey patching is cleaned up for subsequent tests
+    with patch("transformers.models.gemma4.modeling_gemma4"):
+        config = transformers.models.gemma4.configuration_gemma4.Gemma4TextConfig(
+            dtype=torch.bfloat16,
+            rms_norm_eps=1e-5,
+            hidden_size=32,
+            intermediate_size=64,
+            num_hidden_layers=2,
+            num_attention_heads=2,
+            num_key_value_heads=1,
+            head_dim=16,
+            num_kv_shared_layers=0,
+            use_double_wide_mlp=False,
+            hidden_size_per_layer_input=0,
+            # 26B-A4B-style MoE layers: router + routed experts next to the dense MLP.
+            enable_moe_block=True,
+            num_experts=4,
+            top_k_experts=2,
+            moe_intermediate_size=16,
+        )
+        dummy_model_instance = AutoModelForCausalLM.from_config(config)
+
+        moe_norms = ("post_feedforward_layernorm_1", "post_feedforward_layernorm_2", "pre_feedforward_layernorm_2")
+        for layer in dummy_model_instance.model.layers:
+            assert layer.enable_moe_block
+            assert inspect.getsource(layer.experts.forward) != inspect.getsource(LigerExperts.forward)
+            assert inspect.getsource(layer.mlp.forward) != inspect.getsource(LigerGEGLUMLP.forward)
+            for name in moe_norms:
+                assert inspect.getsource(getattr(layer, name).forward) != inspect.getsource(LigerRMSNorm.forward)
+
+        _apply_liger_kernel_to_instance(model=dummy_model_instance)
+
+        for layer in dummy_model_instance.model.layers:
+            assert inspect.getsource(layer.experts.forward) == inspect.getsource(LigerExperts.forward)
+            assert layer.experts._get_name() == LigerExperts.__name__
+            assert layer.experts.liger_moe_activation == "gelu_tanh"
+            # The dense MLP that runs alongside the experts is patched too.
+            assert inspect.getsource(layer.mlp.forward) == inspect.getsource(LigerGEGLUMLP.forward)
+            for name in moe_norms:
+                assert inspect.getsource(getattr(layer, name).forward) == inspect.getsource(LigerRMSNorm.forward)
+            # The router's norm is scale-free and must stay HF's.
+            assert inspect.getsource(layer.router.norm.forward) != inspect.getsource(LigerRMSNorm.forward)
+
+        try:
+            print(dummy_model_instance)
+        except Exception as e:
+            pytest.fail(f"An exception occured in extra_expr: {type(e).__name__} - {e}")
+
+
+@pytest.mark.skipif(not is_gemma4_available(), reason="gemma4 module not available")
 def test_apply_liger_kernel_to_instance_for_gemma4_conditional_generation():
     # Ensure any monkey patching is cleaned up for subsequent tests
     with patch("transformers.models.gemma4.modeling_gemma4"):

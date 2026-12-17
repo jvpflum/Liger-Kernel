@@ -72,9 +72,20 @@ class LigerBlockSparseTop2MLP(nn.Module):
         return self.w2(_swiglu_dispatch(self.w1(x), self.w3(x)))
 
 
+# HF activation name -> fused MoE kernel activation.
+_EXPERTS_ACTIVATIONS = {
+    "silu": "silu",
+    "swish": "silu",
+    "gelu_pytorch_tanh": "gelu_tanh",
+    "gelu_tanh": "gelu_tanh",
+}
+
+
 class LigerExperts(nn.Module):
     """
-    Patch MixtralExperts for transformers v5 or later to use LigerSiLUMulFunction
+    Patch MixtralExperts (and other 3D-weight experts: Qwen3-MoE, DeepSeek, Gemma 4, ...)
+    for transformers v5 or later with the fused grouped-GEMM MoE kernel.
+    SiLU experts run as SwiGLU; ``gelu_pytorch_tanh`` experts (Gemma 4) run as GeGLU.
     https://github.com/huggingface/transformers/blob/393b4b3d28e29b4b05b19b4b7f3242a7fc893637/src/transformers/models/mixtral/modeling_mixtral.py#L63
     """
 
@@ -99,8 +110,11 @@ class LigerExperts(nn.Module):
         self.gate_up_proj = nn.Parameter(torch.empty(self.num_experts, 2 * self.intermediate_dim, self.hidden_dim))
         self.down_proj = nn.Parameter(torch.empty(self.num_experts, self.hidden_dim, self.intermediate_dim))
 
-        if config.hidden_act not in ["silu", "swish"]:
-            raise ValueError(f"Activation function {config.hidden_act} not supported.")
+        # Gemma-style configs name the MLP activation ``hidden_activation``.
+        hidden_act = getattr(config, "hidden_activation", None) or getattr(config, "hidden_act", None)
+        if hidden_act not in _EXPERTS_ACTIVATIONS:
+            raise ValueError(f"Activation function {hidden_act} not supported.")
+        self.liger_moe_activation = _EXPERTS_ACTIVATIONS[hidden_act]
 
     def forward(self, hidden_states, top_k_index, top_k_weights):
         # Reshape to 2D if needed (e.g. batch × seq → tokens)
@@ -111,7 +125,12 @@ class LigerExperts(nn.Module):
         top_k_index_2d = top_k_index.view(-1, top_k_index.shape[-1]).to(torch.int32)
         top_k_weights_2d = top_k_weights.view(-1, top_k_weights.shape[-1])
 
-        out = LigerFusedMoEFunction.apply(x, self.gate_up_proj, self.down_proj, top_k_index_2d, top_k_weights_2d)
+        # Instance patching binds this forward onto the HF experts module, which has no
+        # liger_moe_activation unless the patch sets it; SiLU is the historical default.
+        activation = getattr(self, "liger_moe_activation", "silu")
+        out = LigerFusedMoEFunction.apply(
+            x, self.gate_up_proj, self.down_proj, top_k_index_2d, top_k_weights_2d, activation
+        )
         return out.view(orig_shape)
 
 

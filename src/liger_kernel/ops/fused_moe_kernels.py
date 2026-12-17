@@ -308,6 +308,47 @@ def _moe_router_scatter_kernel(
 
 
 # ---------------------------------------------------------------------------
+# Gated activations shared by the forward and backward GEMM epilogues.
+# ACTIVATION is a constexpr, so each variant compiles to its own kernel.
+#   0 = SiLU (SwiGLU: Mixtral, Qwen3-MoE, DeepSeek, ...)
+#   1 = GELU, tanh approximation (GeGLU: Gemma 4 MoE, `gelu_pytorch_tanh`)
+# ---------------------------------------------------------------------------
+
+@triton.jit
+def _tanh(x):
+    # tanh(x) = 2 * sigmoid(2x) - 1; avoids a libdevice dependency.
+    return 2.0 * tl.sigmoid(2.0 * x) - 1.0
+
+
+@triton.jit
+def _gated_act_fwd(gate, ACTIVATION: tl.constexpr):
+    """act(gate) in fp32."""
+    if ACTIVATION == 1:
+        # 0.5 * g * (1 + tanh(sqrt(2/pi) * (g + 0.044715 * g^3)))
+        inner = 0.7978845608028654 * (gate + 0.044715 * gate * gate * gate)
+        return 0.5 * gate * (1.0 + _tanh(inner))
+    else:
+        return gate * tl.sigmoid(gate)
+
+
+@triton.jit
+def _gated_act_fwd_bwd(gate, ACTIVATION: tl.constexpr):
+    """Returns (act(gate), d act / d gate) in fp32."""
+    if ACTIVATION == 1:
+        inner = 0.7978845608028654 * (gate + 0.044715 * gate * gate * gate)
+        t = _tanh(inner)
+        act = 0.5 * gate * (1.0 + t)
+        dact = 0.5 * (1.0 + t) + 0.5 * gate * (1.0 - t * t) * (
+            0.7978845608028654 * (1.0 + 3.0 * 0.044715 * gate * gate)
+        )
+        return act, dact
+    else:
+        sig = tl.sigmoid(gate)
+        act = gate * sig
+        return act, act * (1.0 - sig) + sig
+
+
+# ---------------------------------------------------------------------------
 # Shared autotune config for all GEMM kernels
 # ---------------------------------------------------------------------------
 
@@ -351,7 +392,7 @@ def _get_dW_autotune_configs():
 
 @triton.autotune(
     configs=_get_gemm_autotune_configs(),
-    key=["H_dim", "I_dim"],
+    key=["H_dim", "I_dim", "ACTIVATION"],
 )
 @triton.jit
 def _fused_up_proj_swiglu_kernel(
@@ -374,6 +415,7 @@ def _fused_up_proj_swiglu_kernel(
     stride_pre_N: tl.constexpr,
     stride_post_TK,
     stride_post_N: tl.constexpr,
+    ACTIVATION: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     BLOCK_K: tl.constexpr,
@@ -444,9 +486,7 @@ def _fused_up_proj_swiglu_kernel(
     tl.store(pre_gate_ptrs, acc_gate.to(pre_act_ptr.dtype.element_ty), mask=out_mask)
     tl.store(pre_up_ptrs, acc_up.to(pre_act_ptr.dtype.element_ty), mask=out_mask)
 
-    sig_gate = tl.sigmoid(acc_gate)
-    silu_gate = acc_gate * sig_gate
-    a_out = silu_gate * acc_up
+    a_out = _gated_act_fwd(acc_gate, ACTIVATION) * acc_up
 
     post_ptrs = post_act_ptr + row_offs[:, None] * stride_post_TK + n_idx[None, :] * stride_post_N
     tl.store(post_ptrs, a_out.to(post_act_ptr.dtype.element_ty), mask=out_mask)
@@ -604,7 +644,7 @@ def _token_gather_weighted_sum_kernel(
 
 @triton.autotune(
     configs=_get_gemm_autotune_configs(),
-    key=["H_dim", "I_dim"],
+    key=["H_dim", "I_dim", "ACTIVATION"],
     reset_to_zero=["dS_ptr"],  # autotune runs multiple configs; atomic_add accumulates, so reset between runs
 )
 @triton.jit
@@ -634,13 +674,14 @@ def _moe_bwd_down_proj_kernel(
     stride_d_pre_N: tl.constexpr,
     stride_wact_TK,
     stride_wact_I: tl.constexpr,
+    ACTIVATION: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     BLOCK_K: tl.constexpr,
 ):
     """Grid: (num_m_tiles, ceil(I/BLOCK_N)).
     Accumulates dA' = dO @ W2^T (dO stays in registers), recomputes y1 from
-    pre_act, applies SwiGLU backward, writes d_pre_act, weighted_act, and dS."""
+    pre_act, applies the gated-activation backward, writes d_pre_act, weighted_act, and dS."""
     pid_m = tl.program_id(0)
     pid_n = tl.program_id(1)
 
@@ -680,15 +721,14 @@ def _moe_bwd_down_proj_kernel(
         w_tile = tl.load(w_ptrs, mask=k_mask[:, None] & n_mask[None, :], other=0.0)
         acc = tl.dot(dO_tile, w_tile, acc=acc)
 
-    # Epilogue: recompute y1 = silu(gate) * up from saved pre_act.
-    # These loads need fp32 for the sigmoid/silu computation.
+    # Epilogue: recompute y1 = act(gate) * up from saved pre_act.
+    # These loads need fp32 for the activation math.
     gate_ptrs = pre_act_ptr + row_offs[:, None] * stride_pre_TK + n_idx[None, :] * stride_pre_N
     up_ptrs = gate_ptrs + I_dim * stride_pre_N
     gate = tl.load(gate_ptrs, mask=out_mask, other=0.0).to(tl.float32)
     up = tl.load(up_ptrs, mask=out_mask, other=0.0).to(tl.float32)
-    sig_gate = tl.sigmoid(gate)
-    silu_gate = gate * sig_gate
-    y1 = silu_gate * up  # (BLOCK_M, BLOCK_N)
+    act_gate, dact_gate = _gated_act_fwd_bwd(gate, ACTIVATION)
+    y1 = act_gate * up  # (BLOCK_M, BLOCK_N)
 
     # Write weighted_act = s_k * y1 for dW2.
     wact_ptrs = weighted_act_ptr + row_offs[:, None] * stride_wact_TK + n_idx[None, :] * stride_wact_I
@@ -704,9 +744,9 @@ def _moe_bwd_down_proj_kernel(
     # Scale once: dA' = s_k * (dO @ W2^T)
     acc = acc * weights[:, None]
 
-    # SwiGLU backward: dgate = d_silu(gate) * up * dA', dup = silu(gate) * dA'.
-    dgate = acc * (silu_gate * (1.0 - sig_gate) + sig_gate) * up
-    dup = acc * silu_gate
+    # Gated backward: dgate = act'(gate) * up * dA', dup = act(gate) * dA'.
+    dgate = acc * dact_gate * up
+    dup = acc * act_gate
     dgate_ptrs = d_pre_act_ptr + row_offs[:, None] * stride_d_pre_TK + n_idx[None, :] * stride_d_pre_N
     dup_ptrs = dgate_ptrs + I_dim * stride_d_pre_N
     tl.store(dgate_ptrs, dgate.to(d_pre_act_ptr.dtype.element_ty), mask=out_mask)
