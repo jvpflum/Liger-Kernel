@@ -33,6 +33,12 @@ from liger_kernel.ops import LigerSparsemaxFunction
 from liger_kernel.ops import LigerTVDLossFunction
 from liger_kernel.ops import fused_linear_score_centering
 
+# Read once at import: Dynamo cannot trace getattr() on an autograd.Function class,
+# so checking this per call graph-broke every compiled FLCE forward.
+_FLCE_SUPPORTS_INNER_IMPL_DISPATCH = getattr(
+    LigerFusedLinearCrossEntropyFunction, "supports_inner_impl_dispatch", False
+)
+
 
 @dataclass
 class CrossEntropyOutput:
@@ -120,7 +126,7 @@ def liger_fused_linear_cross_entropy(
         return_token_accuracy,
         return_predicted_tokens,
     )
-    if getattr(LigerFusedLinearCrossEntropyFunction, "supports_inner_impl_dispatch", False):
+    if _FLCE_SUPPORTS_INNER_IMPL_DISPATCH:
         apply_args += (None, None, chunk_mem_const)
     loss, z_loss, token_accuracy, predicted_tokens = LigerFusedLinearCrossEntropyFunction.apply(*apply_args)
 
