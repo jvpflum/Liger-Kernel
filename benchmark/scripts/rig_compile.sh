@@ -16,6 +16,12 @@ for t in main branch; do
   PYTHONPATH=$W/$t/src python -c "import liger_kernel;print('liger from',liger_kernel.__file__)"
   PYTHONPATH=$W/$t/src python $W/bench.py --tag $t 2>&1 | grep '^{'
 done
+echo "##### branch, every impl traced (ops only)"
+PYTHONPATH=$W/branch/src python $W/bench.py --tag trace_all --ops --trace-all 2>&1 | grep '^{'
+echo "##### branch llama graph-break locations"
+PYTHONPATH=$W/branch/src python $W/bench.py --tag why --llama --why --iters 3 > $W/why.log 2>&1
+grep -E "Graph break|^\{" $W/why.log | sort | uniq -c | sort -rn | head -40
+grep -A12 "Graph break" $W/why.log | grep -E "File \"|line [0-9]+" | sort | uniq -c | sort -rn | head -30
 echo "##### tests on branch"
 cd $W/branch && PYTHONPATH=$W/branch/src python -m pytest -q -p no:cacheprovider test/backends test/transformers/test_rope.py test/transformers/test_layer_norm.py test/transformers/test_cross_entropy.py test/transformers/test_jsd.py 2>&1 | tail -2
 echo "##### DONE"
