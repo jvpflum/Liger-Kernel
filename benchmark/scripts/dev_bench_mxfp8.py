@@ -16,6 +16,36 @@ res = {}
 
 def gbps(nbytes, ms): return nbytes / ms / 1e6
 
+# ---- 0. cast tile sweep ----
+import itertools
+import liger_kernel.ops.mxfp8 as mxm
+def sweep():
+    M, K = 8192, 14336
+    x = torch.randn(M, K, device=dev, dtype=torch.bfloat16); u = torch.randn_like(x); dh = torch.randn_like(x)
+    rows = []
+    for bm, bk, nw in itertools.product([32, 64, 128], [64, 128, 256], [2, 4, 8]):
+        if bm * bk > 32768 or (bm * bk <= 2048 and nw == 8):
+            continue
+        mxm._CAST_CONFIG = {"BLOCK_M": bm, "BLOCK_K": bk, "num_warps": nw}
+        try:
+            t = [bench(lambda: mxfp8_quantize(x)), bench(lambda: mxfp8_quantize(x, colwise=False)),
+                 bench(lambda: swiglu_mxfp8_forward(x, u)), bench(lambda: swiglu_mxfp8_backward(dh, x, u))]
+        except Exception as e:
+            print(f"cfg {bm},{bk},{nw} failed: {type(e).__name__}"); continue
+        rows.append(((bm, bk, nw), t))
+    names = ["dual", "row", "swiglu_fwd", "swiglu_bwd"]
+    for i, n in enumerate(names):
+        best = sorted(rows, key=lambda r: r[1][i])[:3]
+        print(f"sweep {n} {M}x{K}: " + "  ".join(f"{c}={t[i]*1e3:.0f}us" for c, t in best), flush=True)
+    tot = sorted(rows, key=lambda r: r[1][0] + r[1][2] + r[1][3])
+    print("sweep overall best (dual+swiglu fwd+bwd): " + "  ".join(f"{c}={sum(t[i] for i in (0,2,3))*1e3:.0f}us" for c, t in tot[:5]), flush=True)
+    print("sweep default (64,128,4): " + str([f"{v*1e3:.0f}" for v in dict(rows).get((64, 128, 4), [])]), flush=True)
+    bm, bk, nw = tot[0][0]
+    mxm._CAST_CONFIG = {"BLOCK_M": bm, "BLOCK_K": bk, "num_warps": nw}
+    print(f"using {mxm._CAST_CONFIG} for the rest", flush=True)
+if "--no-sweep" not in sys.argv:
+    sweep()
+
 # ---- 1. cast kernels (memory bound) ----
 for M, K in [(8192, 4096), (8192, 14336), (16384, 8192)]:
     x = torch.randn(M, K, device=dev, dtype=torch.bfloat16)
@@ -58,6 +88,15 @@ for M, I in [(8192, 14336), (8192, 11008)]:
 if not mxfp8_supported():
     print("no MX GEMM on this device; stopping"); sys.exit(0)
 
+def gpu_ms(fn):
+    from torch.profiler import profile, ProfilerActivity
+    for _ in range(3): fn()
+    torch.cuda.synchronize()
+    with profile(activities=[ProfilerActivity.CUDA]) as pr:
+        for _ in range(5): fn()
+        torch.cuda.synchronize()
+    return sum(getattr(e, "self_device_time_total", 0) for e in pr.key_averages()) / 5 / 1e3
+
 # ---- 3. Linear fwd+bwd ----
 def step(fn, params, x, dy):
     def run():
@@ -74,6 +113,8 @@ for M, K, N in [(8192, 4096, 4096), (8192, 4096, 14336), (8192, 14336, 4096), (1
     tm = bench(step(lambda: LigerMXFP8LinearFunction.apply(x, w, None), [w], x, dy))
     tf_b = bench(lambda: F.linear(x, w)); tf_m = bench(lambda: LigerMXFP8LinearFunction.apply(x, w, None))
     fl = 6*M*N*K
+    gb, gm = gpu_ms(step(lambda: F.linear(x, w), [w], x, dy)), gpu_ms(step(lambda: LigerMXFP8LinearFunction.apply(x, w, None), [w], x, dy))
+    print(f"  GPU-time only: bf16 {gb:.3f}ms mxfp8 {gm:.3f}ms ({gb/gm:.2f}x)", flush=True)
     print(f"linear {M}x{K}->{N}: fwd+bwd bf16 {tb:.3f}ms ({fl/tb/1e9:.0f} TF) mxfp8 {tm:.3f}ms ({fl/tm/1e9:.0f} TF) speedup {tb/tm:.2f}x | fwd {tf_b:.3f} vs {tf_m:.3f}ms", flush=True)
 
 # ---- 4. SwiGLU MLP fwd+bwd and memory ----
@@ -93,6 +134,8 @@ for M, H, I in [(8192, 4096, 14336), (16384, 4096, 14336), (8192, 8192, 28672)]:
         y = f(); fwd_held = torch.cuda.memory_allocated() - base; y.backward(dy); torch.cuda.synchronize()
         mems.append((fwd_held/2**20, (torch.cuda.max_memory_allocated()-base)/2**20)); del y
     fl = 6*M*H*I*3
+    gb, gm = gpu_ms(step(bf, ps, x, dy)), gpu_ms(step(mx, ps, x, dy))
+    print(f"  MLP GPU-time only: bf16 {gb:.3f}ms mxfp8 {gm:.3f}ms ({gb/gm:.2f}x)", flush=True)
     print(f"mlp M={M} H={H} I={I}: bf16(liger swiglu) {tb:.3f}ms ({fl/tb/1e9:.0f} TF) mxfp8 {tm:.3f}ms ({fl/tm/1e9:.0f} TF) speedup {tb/tm:.2f}x | act mem held {mems[0][0]:.0f}->{mems[1][0]:.0f} MiB, peak {mems[0][1]:.0f}->{mems[1][1]:.0f} MiB", flush=True)
 
 # ---- 5. torchao MXFP8 linear (if installed) ----

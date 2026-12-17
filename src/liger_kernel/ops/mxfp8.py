@@ -27,6 +27,8 @@ Scales follow the OCP / cuBLAS / Transformer Engine recipe: ``scale = 2^ceil(log
 (E8M0 round-up, ``ScalingAlgorithm.MXFP_E8M0_RU`` in PyTorch), so no value saturates.
 """
 
+import os
+
 import torch
 import triton
 import triton.language as tl
@@ -34,10 +36,13 @@ import triton.language as tl
 MX_BLOCK = 32
 E4M3_MAX = 448.0
 
-# Rows of a tile. Must be a multiple of MX_BLOCK: each 32-row slab is one column-wise block.
-_BLOCK_M = 64
-# Columns of a tile. Multiple of 4 * MX_BLOCK so one tile covers whole swizzle column groups.
-_BLOCK_K = 128
+# Cast tile: BLOCK_M rows (a multiple of MX_BLOCK, each 32-row slab is one column-wise block) by
+# BLOCK_K columns (a power of two >= MX_BLOCK), and the warps per program. Override with
+# LIGER_MXFP8_CAST_CONFIG="BLOCK_M,BLOCK_K,NUM_WARPS".
+_CAST_CONFIG = {"BLOCK_M": 64, "BLOCK_K": 128, "num_warps": 4}
+if os.environ.get("LIGER_MXFP8_CAST_CONFIG"):
+    _bm, _bk, _nw = (int(v) for v in os.environ["LIGER_MXFP8_CAST_CONFIG"].split(","))
+    _CAST_CONFIG = {"BLOCK_M": _bm, "BLOCK_K": _bk, "num_warps": _nw}
 
 _PROLOGUE_NONE = 0
 _PROLOGUE_SWIGLU = 1
@@ -345,16 +350,23 @@ class MXFP8Operand:
         self.shape = shape
 
 
+def _scale_buffer(rows, cols, device):
+    # Padding entries are never written by the kernels; zero them only when the layout has any.
+    n = swizzled_scale_numel(rows, cols)
+    alloc = torch.empty if n == rows * (cols // MX_BLOCK) else torch.zeros
+    return alloc(n, dtype=torch.uint8, device=device)
+
+
 def _empty_operand(M, K, device, rowwise, colwise):
     M_pad = _round_up(M, MX_BLOCK)
     fp8 = torch.float8_e4m3fn
     q = s = qt = st = None
     if rowwise:
         q = torch.empty((M, K), dtype=fp8, device=device)
-        s = torch.zeros(swizzled_scale_numel(M, K), dtype=torch.uint8, device=device)
+        s = _scale_buffer(M, K, device)
     if colwise:
         qt = torch.empty((K, M_pad), dtype=fp8, device=device)
-        st = torch.zeros(swizzled_scale_numel(K, M_pad), dtype=torch.uint8, device=device)
+        st = _scale_buffer(K, M_pad, device)
     return MXFP8Operand(q, s, qt, st, (M, K))
 
 
@@ -364,7 +376,7 @@ def _check_inner(K):
 
 
 def _grid(M, K):
-    return (triton.cdiv(M, _BLOCK_M), triton.cdiv(K, _BLOCK_K))
+    return (triton.cdiv(M, _CAST_CONFIG["BLOCK_M"]), triton.cdiv(K, _CAST_CONFIG["BLOCK_K"]))
 
 
 def _launch_quantize(x, u, ld_x, M, K, out, row0, rowwise, colwise, prologue):
@@ -405,9 +417,7 @@ def _launch_quantize(x, u, ld_x, M, K, out, row0, rowwise, colwise, prologue):
         PROLOGUE=prologue,
         ROWWISE=rowwise,
         COLWISE=colwise,
-        BLOCK_M=_BLOCK_M,
-        BLOCK_K=_BLOCK_K,
-        num_warps=4,
+        **_CAST_CONFIG,
     )
 
 
@@ -491,9 +501,7 @@ def swiglu_mxfp8_backward(dh: torch.Tensor, gate: torch.Tensor, up: torch.Tensor
         K,
         ROWWISE=rowwise,
         COLWISE=colwise,
-        BLOCK_M=_BLOCK_M,
-        BLOCK_K=_BLOCK_K,
-        num_warps=4,
+        **_CAST_CONFIG,
     )
     return out
 

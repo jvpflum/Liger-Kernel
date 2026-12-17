@@ -8,7 +8,7 @@ git clone -q --depth 1 -b fp8-mxfp8-linear https://github.com/jvpflum/Liger-Kern
 PT="python -m pytest -q -p no:cacheprovider"
 run_all () {
   python -c "import torch,triton;print('torch',torch.__version__,'triton',triton.__version__,'cuda',torch.version.cuda, torch.cuda.get_device_capability())"
-  (cd lk && PYTHONPATH=$R/lk/src $PT test/transformers/test_mxfp8.py -rs 2>&1 | grep -E "passed|failed|SKIP|Error|assert" | tail -15)
+  (cd lk && PYTHONPATH=$R/lk/src $PT test/transformers/test_mxfp8.py -rs --tb=short 2>&1 | tail -30)
   (cd lk && PYTHONPATH=$R/lk/src python benchmark/scripts/dev_bench_mxfp8.py 2>&1 | grep -v -i warn)
 }
 echo "##### [A] image torch"
