@@ -44,7 +44,13 @@ Fusion alone, for the 8192x14336 SwiGLU: the forward to FP8 takes 494 us vs 805 
 
 Memory for the Llama-8B MLP at 8k tokens: activations held between forward and backward drop from 736 to 660 MiB. Transient peak in backward rises from 1.07 to 1.52 GiB because `[d_gate | d_up]` exists in both FP8 orientations at once.
 
-## Testing
+## Testing Done
+
+- Hardware Type: NVIDIA B300 SXM6 (sm_103), RTX 5090 (sm_120)
+- [ ] run `make test` to ensure correctness (ran the new `test/transformers/test_mxfp8.py`, below; the new code is opt-in and touches no existing module)
+- [x] run `make checkstyle` to ensure code style
+- [ ] run `make test-convergence` to ensure convergence (no model is patched by default; `apply_liger_mxfp8` has its own end-to-end Llama test)
+
 
 `test/transformers/test_mxfp8.py`: 73 pass on B300 (torch 2.15 NGC and torch 2.16) and on RTX 5090 (torch 2.11 and 2.14).
 - The cast is bit-exact against a PyTorch reference across bf16/fp16/fp32, ragged M, zero blocks and NaN/Inf, and against `torch.nn.functional.quantize_tensor` where available (sm_100+).
